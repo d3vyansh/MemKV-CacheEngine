@@ -23,7 +23,11 @@ void Recover(Cache& cache){
                 if (record.contains("evicted")) {
                     cache.del(record.at("evicted").get<std::string>(), 1);
                 }
-                cache.set(key, record.at("value"), 1);
+                std::optional<std::int64_t> expiresAtMs;
+                if (record.contains("expires_at_ms")) {
+                    expiresAtMs = record.at("expires_at_ms").get<std::int64_t>();
+                }
+                cache.set(key, record.at("value"), 1, expiresAtMs);
             } else if (record.at("op") == "DEL") {
                 cache.del(key, 1);
             }

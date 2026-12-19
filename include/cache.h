@@ -35,7 +35,8 @@ class Cache {
         ~Cache() = default ;  
         
         
-        void set(const std::string &key , const json &value , std::int8_t mode ) ;
+        void set(const std::string& key, const json& value, std::int8_t mode,
+                 std::optional<std::int64_t> expiresAtMs = std::nullopt);
         std::optional<json> get( const std::string &key  ) ; 
         void del(const std::string &key , std::int8_t mode  ) ;
         void ttlExpire() ; 

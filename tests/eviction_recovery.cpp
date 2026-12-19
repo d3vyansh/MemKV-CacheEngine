@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -48,6 +49,60 @@ void checkMixedLogRecovery() {
     }
 }
 
+void checkExpirationRecovery() {
+    using namespace std::chrono;
+    const auto unixMs = [](system_clock::time_point time) {
+        return duration_cast<milliseconds>(time.time_since_epoch()).count();
+    };
+
+    std::ofstream("wal.log").close();
+    const auto before = system_clock::now();
+    {
+        Cache cache;
+        cache.set("live", 42, 0);
+    }
+    json record;
+    std::ifstream("wal.log") >> record;
+    const auto deadline = record.at("expires_at_ms").get<std::int64_t>();
+    if (deadline < unixMs(before + minutes(5)) || deadline > unixMs(system_clock::now() + minutes(5))) {
+        throw std::runtime_error("Expected a five-minute absolute deadline in the WAL");
+    }
+
+    // Simulate a restart with only one second left on the original TTL.
+    const auto expires = system_clock::now() + seconds(1);
+    record["expires_at_ms"] = unixMs(expires);
+    std::ofstream("wal.log") << record << '\n';
+    {
+        Cache restored;
+        Recover(restored);
+        if (restored.get("live") != json(42)) {
+            throw std::runtime_error("Lost an unexpired key during recovery");
+        }
+        std::this_thread::sleep_until(expires + milliseconds(20));
+        if (restored.get("live")) {
+            throw std::runtime_error("Recovery extended the original TTL");
+        }
+    }
+    Cache restarted;
+    Recover(restarted);
+    if (restarted.get("live")) {
+        throw std::runtime_error("Restored a key after its deadline");
+    }
+}
+
+void checkExpiredOverwrite() {
+    std::ofstream("wal.log")
+        << "SET victim 1\n"
+        << R"({"op":"SET","key":"old","value":2})" << '\n'
+        << R"({"op":"SET","key":"old","value":3,"expires_at_ms":1})" << '\n'
+        << R"({"op":"SET","key":"new","value":4,"evicted":"victim","expires_at_ms":1})" << '\n';
+    Cache restored;
+    Recover(restored);
+    if (restored.get("victim") || restored.get("old") || restored.get("new")) {
+        throw std::runtime_error("Expired writes must still supersede old and evicted keys");
+    }
+}
+
 int main() {
     // Cache and Recover both use wal.log in the working directory.
     const auto original = fs::current_path();
@@ -61,6 +116,8 @@ int main() {
     try {
         checkEvictionRecovery();
         checkMixedLogRecovery();
+        checkExpirationRecovery();
+        checkExpiredOverwrite();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;

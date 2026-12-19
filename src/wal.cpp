@@ -21,9 +21,10 @@ WAL::~WAL() {
 }
 
 void WAL::logSet(const std::string& key, const nlohmann::json& value,
-                 const std::optional<std::string>& evicted) {
+                 const std::optional<std::string>& evicted, std::int64_t expiresAtMs) {
     // Reads affect LFU order but are not logged. Persist the decision with the write.
-    nlohmann::json record = {{"op", "SET"}, {"key", key}, {"value", value}};
+    nlohmann::json record = {{"op", "SET"}, {"key", key}, {"value", value},
+                             {"expires_at_ms", expiresAtMs}};
     if (evicted) {
         record["evicted"] = *evicted;
     }

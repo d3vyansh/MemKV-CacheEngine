@@ -7,6 +7,7 @@
 #include <thread>
 #include <atomic>
 #include <optional>
+#include <cstdint>
 #include "json.hpp"
 
 class WAL {
@@ -19,7 +20,7 @@ public:
 
     // log operations
     void logSet(const std::string& key, const nlohmann::json& value,
-                const std::optional<std::string>& evicted);
+                const std::optional<std::string>& evicted, std::int64_t expiresAtMs);
     void logDel(const std::string& key);
 
 private:

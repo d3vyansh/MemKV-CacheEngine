@@ -1,4 +1,5 @@
 #include "cache.h"
+#include <algorithm>
 #include <iostream>
 #include <chrono>
 #include <optional>
@@ -19,19 +20,33 @@ bool Cache::isExpired(const std:: string &key){
     return false;
 }
 
-void Cache::set(const std::string& key, const json& value, std::int8_t mode) {
+void Cache::set(const std::string& key, const json& value, std::int8_t mode,
+                std::optional<std::int64_t> expiresAtMs) {
+    using namespace std::chrono;
     std::lock_guard<std::mutex> lock(mtx);
     if (max_size == 0) return;
+
+    // Persist wall time across restarts, then measure the remaining TTL monotonically.
+    const auto start = steady_clock::now();
+    const auto nowMs = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    constexpr auto ttl = duration_cast<milliseconds>(minutes(5));
+    const auto deadlineMs = expiresAtMs.value_or(nowMs + ttl.count());
+    if (deadlineMs <= nowMs) {
+        // An expired overwrite still supersedes an earlier value for this key.
+        eraseUnlocked(key);
+        return;
+    }
+    const auto remaining = std::min(ttl, milliseconds(deadlineMs - nowMs));
 
     std::optional<std::string> evicted;
     if (cache_map.size() >= max_size && cache_map.find(key) == cache_map.end()) {
         evicted = leastFrequentKey();
     }
-    if (mode == 0) wal.logSet(key, value, evicted);
+    if (mode == 0) wal.logSet(key, value, evicted, deadlineMs);
     if (evicted) eraseUnlocked(*evicted);
 
     cache_map[key] = value;
-    expiration_map[key] = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    expiration_map[key] = start + remaining;
     touchKey(key);
 }
 
