@@ -5,7 +5,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <thread>
-#include <atomic>
+#include <fstream>
 #include <optional>
 #include <cstdint>
 #include "json.hpp"
@@ -24,16 +24,17 @@ public:
     void logDel(const std::string& key);
 
 private:
+    void enqueue(std::string entry);
     void worker();  // background thread
 
-    std::string filename;
+    std::ofstream out;
 
     std::queue<std::string> queue;
     std::mutex mtx;
     std::condition_variable cv;
 
     std::thread worker_thread;
-    std::atomic<bool> stop;
+    bool stop = false;
 
     
 };

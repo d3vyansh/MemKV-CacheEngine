@@ -1,57 +1,99 @@
 #include "recover.h"
 
-#include <mutex> 
-#include <string>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
+#include <utility>
 
-void Recover(Cache& cache){
-    const std::string filename = "wal.log" ; 
+namespace {
+// Convert space-delimited logs to the same shape as current records.
+json parseRecord(const std::string& line) {
+    const auto first = line.find_first_not_of(" \t\r");
+    if (first == std::string::npos) return nullptr;
+    if (line[first] == '{') return json::parse(line, nullptr, false);
 
-    std::ifstream file(filename);
-    if (!file.is_open()) {
+    std::istringstream input(line);
+    std::string op, key;
+    input >> op >> key;
+    if (key.empty()) return json::value_t::discarded;
+    if (op == "SET") {
+        std::string value;
+        std::getline(input, value);
+        auto parsed = json::parse(value, nullptr, false);
+        if (parsed.is_discarded()) return parsed;
+        return {{"op", op}, {"key", key}, {"value", std::move(parsed)}};
+    }
+    std::string extra;
+    if (op != "DEL" || input >> extra) return json::value_t::discarded;
+    return {{"op", op}, {"key", key}};
+}
+
+void replay(Cache& cache, const json& record) {
+    if (record.is_null()) return;
+    const auto key = record.at("key").get<std::string>();
+    const auto op = record.at("op").get<std::string>();
+    if (op == "DEL") {
+        cache.del(key, 1);
         return;
     }
+    if (op != "SET") throw std::invalid_argument("unknown operation");
 
+    // Validate the whole SET before applying its eviction.
+    const auto& value = record.at("value");
+    std::optional<std::int64_t> expiresAtMs;
+    if (record.contains("expires_at_ms")) {
+        const auto& expiry = record.at("expires_at_ms");
+        if (!expiry.is_number_integer() ||
+            (expiry.is_number_unsigned() && expiry.get<std::uint64_t>() > std::numeric_limits<std::int64_t>::max())) {
+            throw std::invalid_argument("invalid expiration timestamp");
+        }
+        expiresAtMs = expiry.get<std::int64_t>();
+    }
+    if (record.contains("evicted")) {
+        cache.del(record.at("evicted").get<std::string>(), 1);
+    }
+    cache.set(key, value, 1, expiresAtMs);
+}
+}
+
+void Recover(Cache& cache) {
+    const std::string filename = "wal.log";
+    std::ifstream file(filename, std::ios::binary);
+    if (!file) throw std::runtime_error("Cannot open wal.log for recovery");
 
     std::string line;
+    std::size_t lineNumber = 0;
+    std::uintmax_t offset = 0;
     while (std::getline(file, line)) {
-        if (!line.empty() && line.front() == '{') {
-            const auto record = nlohmann::json::parse(line);
-            const auto key = record.at("key").get<std::string>();
-            if (record.at("op") == "SET") {
-                if (record.contains("evicted")) {
-                    cache.del(record.at("evicted").get<std::string>(), 1);
-                }
-                std::optional<std::int64_t> expiresAtMs;
-                if (record.contains("expires_at_ms")) {
-                    expiresAtMs = record.at("expires_at_ms").get<std::int64_t>();
-                }
-                cache.set(key, record.at("value"), 1, expiresAtMs);
-            } else if (record.at("op") == "DEL") {
-                cache.del(key, 1);
-            }
-            continue;
+        ++lineNumber;
+        const bool unterminated = file.eof();
+        const auto location = "wal.log line " + std::to_string(lineNumber);
+        const auto record = parseRecord(line);
+        if (record.is_discarded()) {
+            if (!unterminated) throw std::runtime_error(location + ": malformed record");
+            file.close();
+            std::filesystem::resize_file(filename, offset);
+            std::cerr << "Removed interrupted write at " << location << '\n';
+            return;
+        }
+        try {
+            replay(cache, record);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(location + ": " + error.what());
         }
 
-        // Older logs contain space-delimited SET and DEL entries.
-        std::istringstream iss(line);
-        std::string op, key, value;
-        iss >> op;
-
-        if (op == "SET") {
-            iss >> key;
-            std::getline(iss, value);
-            nlohmann::json json_value = nlohmann::json::parse(value);
-
-            cache.set(key, json_value , 1 );
-            // Handle SET operation
-        } else if (op == "DEL") {
-            iss >> key;
-            // Handle DEL operation
-            cache.del(key, 1 ) ; 
+        if (unterminated) {
+            // Preserve a complete final record and separate it from the next append.
+            file.close();
+            std::ofstream append(filename, std::ios::binary | std::ios::app);
+            append << '\n';
+            if (!append.flush()) throw std::runtime_error("Cannot terminate " + location);
+            return;
         }
+        offset += line.size() + 1; // Binary mode counts both bytes of a CRLF ending.
     }
-
-    file.close();
+    if (file.bad() || !file.eof()) throw std::runtime_error("Error reading wal.log");
 }

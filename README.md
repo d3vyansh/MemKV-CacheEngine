@@ -227,39 +227,38 @@ To continuously poll the health endpoint, use the provided script `poll_health.s
 
 ## Building the Project
 
-### Prerequisites
-- C++17 compatible compiler (GCC, Clang, MSVC)
-- Make or CMake (optional)
+Use CMake 3.20 or newer and a C++17 compiler. On Ubuntu or WSL, install the tools once with `sudo apt install build-essential cmake`. Run these commands from the project root.
 
-### Compilation
-
-**Using g++:**
 ```bash
-g++ -std=c++17 -pthread -I./include -I./third-party \
-    src/main.cpp src/cache.cpp src/server.cpp src/ttl.cpp \
-    -o cache_server
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-**Using MSVC (Windows):**
-```powershell
-cl /EHsc /std:c++17 /I.\include /I.\third-party ^
-   src\main.cpp src\cache.cpp src\server.cpp src\ttl.cpp ^
-   /Fe:cache_server.exe
-```
+CTest runs recovery tests with temporary logs. To build only the server, add `-DBUILD_TESTING=OFF` to the first command.
 
 ## Usage
 
 ### Starting the Server
 
+Run the server from the build directory to keep its `wal.log` separate from the repository's sample log.
+
 ```bash
-./cache_server  # Linux/Mac
-cache_server.exe  # Windows
+cd build
+./cache_server
 ```
 
-Output:
-```
-Starting Cache Server on port 8080...
-```
+With Visual Studio's multi-configuration generator, run `.\Release\cache_server.exe` from the build directory in PowerShell.
+
+The default startup message is `Starting Cache Server on port 8080...`.
+
+### Recovery after a crash
+
+At startup MemKV replays JSON records and older space-delimited records. A write with an expiration timestamp keeps its original deadline. Older records without a timestamp receive a five-minute TTL on replay.
+
+MemKV removes an incomplete final write that lacks a newline. It preserves a complete final record missing only the newline and adds the separator before the next write. A malformed newline-terminated record stops startup and reports its line number. Keep a copy of the log before repairing that line.
+
+The server acknowledges writes when they enter the WAL queue. A crash can lose recent writes that have yet to reach disk.
 
 ### Example Usage with curl
 

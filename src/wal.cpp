@@ -1,10 +1,13 @@
 #include "wal.h"
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
+#include <utility>
 
 WAL::WAL(const std::string& filename)
-    : filename(filename), stop(false)
+    : out(filename, std::ios::app)
 {
+    if (!out) throw std::runtime_error("Cannot open " + filename + " for append");
     worker_thread = std::thread(&WAL::worker, this);
 }
 
@@ -28,35 +31,24 @@ void WAL::logSet(const std::string& key, const nlohmann::json& value,
     if (evicted) {
         record["evicted"] = *evicted;
     }
-    std::string entry = record.dump();
-
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        queue.push(entry);
-    }
-
-    cv.notify_one();
+    enqueue(record.dump());
 }
 
 void WAL::logDel(const std::string& key) {
-    std::string entry = nlohmann::json({{"op", "DEL"}, {"key", key}}).dump();
+    enqueue(nlohmann::json({{"op", "DEL"}, {"key", key}}).dump());
+}
 
+void WAL::enqueue(std::string entry) {
     {
         std::lock_guard<std::mutex> lock(mtx);
-        queue.push(entry);
+        if (!out) throw std::runtime_error("WAL writer failed");
+        queue.push(std::move(entry));
     }
 
     cv.notify_one();
 }
 
 void WAL::worker() {
-    std::ofstream out(filename, std::ios::app);
-
-    if (!out.is_open()) {
-        std::cerr << "Failed to open WAL file\n";
-        return;
-    }
-
     while (true) {
         std::unique_lock<std::mutex> lock(mtx);
 
@@ -70,12 +62,12 @@ void WAL::worker() {
             queue.pop();
         }
 
-        out.flush();
+        if (!out.flush()) {
+            std::cerr << "WAL write failed. Rejecting subsequent writes.\n";
+            return;
+        }
 
-        // exit condition AFTER draining
         if (stop) break;
     }
-
-    out.close();
 }
 

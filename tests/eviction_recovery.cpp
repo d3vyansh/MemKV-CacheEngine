@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <thread>
 
@@ -103,6 +104,50 @@ void checkExpiredOverwrite() {
     }
 }
 
+void checkTailRecovery() {
+    for (const std::string tail : {R"({"op":"SET","key":"cut","value":)", "SET cut [1,", "SE",
+                                   R"({"op":"SET","key":"complete","value":2})"}) {
+        std::ofstream("wal.log", std::ios::binary) << "SET first 1\r\n" << tail;
+        {
+            Cache cache;
+            Recover(cache);
+            cache.set("after", 3, 0);
+        }
+        // A second restart catches a new record accidentally joined to the damaged tail.
+        Cache restored;
+        Recover(restored);
+        if (restored.get("first") != json(1) || restored.get("cut") || restored.get("after") != json(3)) {
+            throw std::runtime_error("Failed to append after repairing the WAL tail");
+        }
+        if (tail.back() == '}' && restored.get("complete") != json(2)) {
+            throw std::runtime_error("Lost a complete record missing its final newline");
+        }
+    }
+}
+
+void checkCorruptRecords() {
+    for (const std::string invalid : {
+             "SET broken [", "DEL", "UNKNOWN key", "{bad json}", R"({"op":"UNKNOWN","key":"first"})",
+             R"({"op":"SET","key":"bad","value":1,"expires_at_ms":18446744073709551615})",
+             R"({"op":"SET","key":"bad","evicted":"first"})",
+             R"({"op":"SET","key":"bad","value":1,"evicted":"first","expires_at_ms":"x"})"}) {
+        const std::string contents = "SET first 1\n" + invalid + "\nSET later 3\n";
+        std::ofstream("wal.log", std::ios::binary) << contents;
+        Cache cache;
+        bool reported = false;
+        try {
+            Recover(cache);
+        } catch (const std::runtime_error& error) {
+            reported = std::string(error.what()).find("line 2") != std::string::npos;
+        }
+        std::ifstream file("wal.log", std::ios::binary);
+        const std::string actual(std::istreambuf_iterator<char>{file}, {});
+        if (!reported || actual != contents || cache.get("first") != json(1) || cache.get("later")) {
+            throw std::runtime_error("Expected recovery to stop safely at the corrupt record");
+        }
+    }
+}
+
 int main() {
     // Cache and Recover both use wal.log in the working directory.
     const auto original = fs::current_path();
@@ -118,6 +163,8 @@ int main() {
         checkMixedLogRecovery();
         checkExpirationRecovery();
         checkExpiredOverwrite();
+        checkTailRecovery();
+        checkCorruptRecords();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;
