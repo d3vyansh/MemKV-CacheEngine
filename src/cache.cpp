@@ -19,15 +19,20 @@ bool Cache::isExpired(const std:: string &key){
     return false;
 }
 
-void Cache:: set(std::string const &key , json const &value , std::int8_t mode ){
-    std::lock_guard<std::mutex> lock(mtx) ; 
-    if(mode == 0 )  wal.logSet(key, value.dump());
-    if( cache_map.find(key) == cache_map.end() && cache_map.size() >= max_size ) LFUevict() ;
-    cache_map[key] = value ;
-    expiration_map[key] = std::chrono::steady_clock::now() + std::chrono::minutes(5) ;
-    touchKey(key) ;
-    evictIfNeeded() ;
+void Cache::set(const std::string& key, const json& value, std::int8_t mode) {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (max_size == 0) return;
 
+    std::optional<std::string> evicted;
+    if (cache_map.size() >= max_size && cache_map.find(key) == cache_map.end()) {
+        evicted = leastFrequentKey();
+    }
+    if (mode == 0) wal.logSet(key, value, evicted);
+    if (evicted) eraseUnlocked(*evicted);
+
+    cache_map[key] = value;
+    expiration_map[key] = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    touchKey(key);
 }
 
 std::optional<json> Cache::get ( const std::string &key){
@@ -43,7 +48,11 @@ std::optional<json> Cache::get ( const std::string &key){
 
 void Cache::del(const std::string &key , std::int8_t mode) {
     std::lock_guard<std::mutex> lock(mtx);
-    if(mode == 0 )  wal.logDel(key);    
+    if (mode == 0) wal.logDel(key);
+    eraseUnlocked(key);
+}
+
+void Cache::eraseUnlocked(const std::string& key) {
     cache_map.erase(key);
     expiration_map.erase(key);
 
@@ -122,34 +131,15 @@ void Cache::touchKey(const std::string &key) {
     itlist[key] = flist[frequency].begin();
 }
 
-void Cache::evictIfNeeded(){
-    while(cache_map.size() > max_size){
-        LFUevict() ;
-    }
+std::string Cache::leastFrequentKey() const {
+    return flist.at(*freqSet.begin()).back();
 }
 
-void Cache::LFUevict(){
-    std::int32_t min_freq = 0 ; 
-    if(freqSet.size() == 0 )return  ;
-    while(freqSet.size() >0 ){
-        min_freq = *freqSet.begin() ; 
-        if( flist[min_freq].size() > 0 )break ; 
-        else { 
-            flist.erase(min_freq) ; 
-            freqSet.erase(min_freq); 
-
-        }
+void Cache::LFUevict() {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!freqSet.empty()) {
+        const auto key = leastFrequentKey();
+        wal.logDel(key);
+        eraseUnlocked(key);
     }
-    std::string key = flist[min_freq].back() ; 
-    cache_map.erase(key); 
-    itlist.erase(key) ; 
-    flist[min_freq].pop_back() ; 
-    freq.erase(key) ; 
-    expiration_map.erase(key) ; 
-    if( flist[min_freq].size() == 0 ) {
-        flist.erase(min_freq) ; 
-        freqSet.erase(min_freq ) ; 
-
-    }
-
 }

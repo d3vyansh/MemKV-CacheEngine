@@ -6,6 +6,8 @@
 #include <condition_variable>
 #include <thread>
 #include <atomic>
+#include <optional>
+#include "json.hpp"
 
 class WAL {
 public:
@@ -16,7 +18,8 @@ public:
     ~WAL();
 
     // log operations
-    void logSet(const std::string& key, const std::string& value);
+    void logSet(const std::string& key, const nlohmann::json& value,
+                const std::optional<std::string>& evicted);
     void logDel(const std::string& key);
 
 private:

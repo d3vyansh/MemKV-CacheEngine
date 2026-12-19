@@ -27,7 +27,8 @@ class Cache {
 
         bool isExpired(const std::string &key);
         void touchKey(const std::string &key);
-        void evictIfNeeded();
+        void eraseUnlocked(const std::string& key);
+        std::string leastFrequentKey() const;
 
     public:
         Cache(size_t cap = 100): max_size(cap), wal("wal.log") {} ;

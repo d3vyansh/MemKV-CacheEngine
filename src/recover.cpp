@@ -16,9 +16,21 @@ void Recover(Cache& cache){
 
     std::string line;
     while (std::getline(file, line)) {
-        // Process each line from the file
+        if (!line.empty() && line.front() == '{') {
+            const auto record = nlohmann::json::parse(line);
+            const auto key = record.at("key").get<std::string>();
+            if (record.at("op") == "SET") {
+                if (record.contains("evicted")) {
+                    cache.del(record.at("evicted").get<std::string>(), 1);
+                }
+                cache.set(key, record.at("value"), 1);
+            } else if (record.at("op") == "DEL") {
+                cache.del(key, 1);
+            }
+            continue;
+        }
 
-        
+        // Older logs contain space-delimited SET and DEL entries.
         std::istringstream iss(line);
         std::string op, key, value;
         iss >> op;

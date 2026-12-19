@@ -20,8 +20,14 @@ WAL::~WAL() {
     }
 }
 
-void WAL::logSet(const std::string& key, const std::string& value) {
-    std::string entry = "SET " + key + " " + value;
+void WAL::logSet(const std::string& key, const nlohmann::json& value,
+                 const std::optional<std::string>& evicted) {
+    // Reads affect LFU order but are not logged. Persist the decision with the write.
+    nlohmann::json record = {{"op", "SET"}, {"key", key}, {"value", value}};
+    if (evicted) {
+        record["evicted"] = *evicted;
+    }
+    std::string entry = record.dump();
 
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -32,7 +38,7 @@ void WAL::logSet(const std::string& key, const std::string& value) {
 }
 
 void WAL::logDel(const std::string& key) {
-    std::string entry = "DEL " + key;
+    std::string entry = nlohmann::json({{"op", "DEL"}, {"key", key}}).dump();
 
     {
         std::lock_guard<std::mutex> lock(mtx);
