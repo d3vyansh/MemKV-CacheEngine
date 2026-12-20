@@ -5,6 +5,7 @@
 #include <optional>
 #include "json.hpp"
 #include <mutex>
+#include <stdexcept>
 #include "wal.h"
 using json = nlohmann::json;
 
@@ -21,23 +22,26 @@ bool Cache::isExpired(const std:: string &key){
 }
 
 void Cache::set(const std::string& key, const json& value, std::int8_t mode,
-                std::optional<std::int64_t> expiresAtMs) {
+                std::optional<std::int64_t> expiresAtMs, std::chrono::seconds ttl) {
     using namespace std::chrono;
+    if (ttl <= seconds::zero() || ttl > maxTTL) {
+        throw std::invalid_argument("TTL is out of range");
+    }
     std::lock_guard<std::mutex> lock(mtx);
     if (max_size == 0) return;
 
     // Persist wall time across restarts, then measure the remaining TTL monotonically.
     const auto start = steady_clock::now();
     const auto nowMs = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    constexpr auto ttl = duration_cast<milliseconds>(minutes(5));
-    const auto deadlineMs = expiresAtMs.value_or(nowMs + ttl.count());
+    const auto deadlineMs = expiresAtMs.value_or(nowMs + duration_cast<milliseconds>(ttl).count());
     if (deadlineMs <= nowMs) {
         // An expired overwrite still supersedes an earlier value for this key.
         eraseUnlocked(key);
         return;
     }
-    const auto remaining = std::min(ttl, milliseconds(deadlineMs - nowMs));
+    const auto remaining = std::min(duration_cast<milliseconds>(maxTTL), milliseconds(deadlineMs - nowMs));
 
+    if (isExpired(key)) eraseUnlocked(key);
     std::optional<std::string> evicted;
     if (cache_map.size() >= max_size && cache_map.find(key) == cache_map.end()) {
         evicted = leastFrequentKey();
@@ -54,17 +58,23 @@ std::optional<json> Cache::get ( const std::string &key){
     std::lock_guard<std::mutex> lock(mtx) ;     
     auto it = cache_map.find(key) ; 
     if(it == cache_map.end()) return std::nullopt ;
-    if ( isExpired(key)) return std::nullopt ;
+    if (isExpired(key)) {
+        eraseUnlocked(key);
+        return std::nullopt;
+    }
     touchKey(key) ;
     return it->second ;
     
 
 }
 
-void Cache::del(const std::string &key , std::int8_t mode) {
+bool Cache::del(const std::string& key, std::int8_t mode) {
     std::lock_guard<std::mutex> lock(mtx);
-    if (mode == 0) wal.logDel(key);
+    if (cache_map.find(key) == cache_map.end()) return false;
+    const bool live = !isExpired(key);
+    if (mode == 0 && live) wal.logDel(key);
     eraseUnlocked(key);
+    return live;
 }
 
 void Cache::eraseUnlocked(const std::string& key) {

@@ -17,7 +17,7 @@ A high-performance, thread-safe in-memory cache server with HTTP API interface, 
 
 - **Thread-Safe Operations**: All cache operations are protected with mutex locks for concurrent access
 - **LRU Eviction Policy**: Automatically evicts least recently used items when capacity is reached
-- **TTL (Time-To-Live)**: Automatic expiration of cache entries after 5 minutes
+- **TTL (Time-To-Live)**: Per-key expiration with a five-minute default
 - **HTTP REST API**: Easy-to-use REST API for cache operations
 - **JSON Support**: Store and retrieve any JSON-serializable data
 - **Background TTL Cleaner**: Dedicated thread for periodic cleanup of expired entries
@@ -69,7 +69,7 @@ The MemKV is built on a layered architecture:
 
 #### TTL Management
 ```
-1. Set expiration time on every SET operation (current_time + 5 minutes)
+1. Set expiration on each write using ttl_seconds (default 300 seconds)
 2. Check expiration on GET operations
 3. Background thread runs every 1 second to clean expired entries
 ```
@@ -115,7 +115,7 @@ The `Cache` class is the core component with the following key methods:
 
 **`void set(const std::string &key, const json &value)`**
 - Stores a key-value pair in the cache
-- Sets expiration time to 5 minutes from now
+- Resets expiration using the requested TTL or the five-minute default
 - Updates LRU order (moves to front)
 - Triggers eviction if capacity exceeded
 
@@ -124,8 +124,8 @@ The `Cache` class is the core component with the following key methods:
 - Returns `std::nullopt` if key doesn't exist or has expired
 - Updates LRU order on successful retrieval
 
-**`void del(const std::string &key)`**
-- Removes a key from all data structures (cache, expiration, LRU)
+**`bool del(const std::string& key, std::int8_t mode)`**
+- Removes the key and returns whether a live value existed
 
 **`void ttlExpire()`**
 - Scans all entries and removes expired ones
@@ -145,16 +145,14 @@ The `Cache` class is the core component with the following key methods:
 
 ### TTL Cleaner Thread
 
-A dedicated background thread runs continuously:
-- Sleeps for 1 second intervals
-- Calls `cache.ttlExpire()` to remove expired entries
-- Ensures automatic cleanup without blocking main operations
+A background thread calls `cache.ttlExpire()` once a second. Shutdown wakes the cleaner and joins it before the cache is destroyed.
 
 ### HTTP Server
 
 The server provides a simple REST API:
 - **POST /set**: Add or update cache entry
 - **GET /get**: Retrieve cache entry
+- **DELETE /delete**: Remove a cache entry
 - **GET /health**: Check server health status and uptime
 
 ## API Endpoints
@@ -171,13 +169,14 @@ Check the health and uptime of the cache server.
 ```
 
 ### POST /set
-Store a value in the cache.
+Supply a nonempty string `key` and any JSON `value`, including `null`. Optional `ttl_seconds` accepts whole numbers from 1 through 2147483647. Each write resets the TTL to the supplied duration or 300 seconds when omitted.
 
 **Request:**
 ```json
 {
   "key": "user:123",
-  "value": {"name": "John Doe", "age": 30}
+  "value": {"name": "John Doe", "age": 30},
+  "ttl_seconds": 60
 }
 ```
 
@@ -189,14 +188,8 @@ Store a value in the cache.
 ```
 
 ### GET /get
-Retrieve a value from the cache.
 
-**Request:**
-```json
-{
-  "key": "user:123"
-}
-```
+Use `GET /get?key=user%3A123`. Existing clients can also send a JSON body such as `{"key":"user:123"}`. The query parameter takes precedence.
 
 **Response (found):**
 ```json
@@ -206,12 +199,18 @@ Retrieve a value from the cache.
 }
 ```
 
-**Response (not found/expired):**
+**HTTP 404 for missing or expired keys**
 ```json
 {
   "status": "not_found"
 }
 ```
+
+### DELETE /delete
+
+Use `DELETE /delete?key=user%3A123` or supply the key in a JSON body. Deleting a live entry returns HTTP 200 with `{"status":"ok"}`. Missing and expired keys return HTTP 404.
+
+Invalid keys, malformed JSON, missing values and invalid TTLs return HTTP 400 with a JSON error message.
 
 ### Continuous Health Polling
 
@@ -235,7 +234,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs recovery tests with temporary logs. To build only the server, add `-DBUILD_TESTING=OFF` to the first command.
+CTest runs recovery tests with temporary logs. On Unix systems with Python 3, it also runs HTTP and shutdown tests against a local server. To build only the server, add `-DBUILD_TESTING=OFF` to the first command.
 
 ## Usage
 
@@ -251,6 +250,8 @@ cd build
 With Visual Studio's multi-configuration generator, run `.\Release\cache_server.exe` from the build directory in PowerShell.
 
 The default startup message is `Starting Cache Server on port 8080...`.
+
+Set `PORT` to an integer from 1 through 65535 to use a different port. An invalid or occupied port causes startup to exit with an error. Press Ctrl+C or send SIGTERM on Unix to stop accepting requests, finish active work, stop the cleaner and drain the WAL queue.
 
 ### Recovery after a crash
 
@@ -271,9 +272,12 @@ curl -X POST http://localhost:8080/set \
 
 **Get a value:**
 ```bash
-curl -X GET http://localhost:8080/get \
-  -H "Content-Type: application/json" \
-  -d '{"key": "user:1"}'
+curl 'http://localhost:8080/get?key=user%3A1'
+```
+
+**Delete a value**
+```bash
+curl -X DELETE 'http://localhost:8080/delete?key=user%3A1'
 ```
 
 ## Technical Specifications
@@ -287,7 +291,7 @@ curl -X GET http://localhost:8080/get \
 
 ### Capacity & Limits
 - **Default Max Size**: 100 entries (configurable via constructor)
-- **TTL Duration**: 5 minutes (hardcoded in `cache.cpp`)
+- **TTL Duration**: Configurable per write, default 300 seconds
 - **Cleanup Interval**: 1 second
 
 ### Thread Safety
@@ -304,16 +308,13 @@ curl -X GET http://localhost:8080/get \
 
 Potential improvements for the cache engine:
 
-1. **Configurable TTL**: Allow per-key TTL settings
-2. **Additional Eviction Policies**: LFU (Least Frequently Used), FIFO
-3. **Persistence**: Save/load cache state to disk
-4. **Metrics & Monitoring**: Hit/miss rates, memory usage
-5. **DELETE Endpoint**: HTTP endpoint for cache deletion
-6. **Batch Operations**: Set/get multiple keys in one request
-7. **Read-Write Locks**: Improve concurrent read performance
-8. **Memory Pooling**: Reduce allocation overhead
-9. **Compression**: Compress large values
-10. **Distributed Cache**: Multi-node support with consistent hashing
+1. **Additional Eviction Policies**: FIFO
+2. **Metrics & Monitoring**: Hit/miss rates, memory usage
+3. **Batch Operations**: Set/get multiple keys in one request
+4. **Read-Write Locks**: Improve concurrent read performance
+5. **Memory Pooling**: Reduce allocation overhead
+6. **Compression**: Compress large values
+7. **Distributed Cache**: Multi-node support with consistent hashing
 
 
 ## Author

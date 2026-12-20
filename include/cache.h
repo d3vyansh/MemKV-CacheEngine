@@ -6,6 +6,7 @@
 #include <chrono>
 #include <optional>
 #include <list>
+#include <limits>
 #include <set>
 #include "wal.h"
 using json = nlohmann::json;
@@ -35,10 +36,14 @@ class Cache {
         ~Cache() = default ;  
         
         
+        static constexpr std::chrono::seconds defaultTTL{300};
+        static constexpr std::chrono::seconds maxTTL{std::numeric_limits<std::int32_t>::max()};
+
         void set(const std::string& key, const json& value, std::int8_t mode,
-                 std::optional<std::int64_t> expiresAtMs = std::nullopt);
+                 std::optional<std::int64_t> expiresAtMs = std::nullopt,
+                 std::chrono::seconds ttl = defaultTTL);
         std::optional<json> get( const std::string &key  ) ; 
-        void del(const std::string &key , std::int8_t mode  ) ;
+        bool del(const std::string& key, std::int8_t mode);
         void ttlExpire() ; 
         void LFUevict() ; 
 

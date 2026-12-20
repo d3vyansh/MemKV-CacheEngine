@@ -1,12 +1,14 @@
 #include "ttl.h"
-#include <thread>
 #include <chrono>
 
-using namespace std;
+TTLCleaner::TTLCleaner(Cache& cache)
+    : worker([&cache, done = stop.get_future()] {
+          while (done.wait_for(std::chrono::seconds(1)) == std::future_status::timeout) {
+              cache.ttlExpire();
+          }
+      }) {}
 
-void start_ttl_cleaner(Cache& cache) {
-    while (true) {
-        this_thread::sleep_for(chrono::seconds(1));
-        cache.ttlExpire();
-    }
+TTLCleaner::~TTLCleaner() {
+    stop.set_value();
+    worker.join();
 }

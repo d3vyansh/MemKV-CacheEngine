@@ -2,4 +2,15 @@
 
 #include "cache.h"
 
-void start_ttl_cleaner(Cache& cache);
+#include <future>
+#include <thread>
+
+class TTLCleaner {
+public:
+    explicit TTLCleaner(Cache& cache);
+    ~TTLCleaner();
+
+private:
+    std::promise<void> stop;
+    std::thread worker;
+};
