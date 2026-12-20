@@ -1,6 +1,6 @@
 # MemKV
 
-A high-performance, thread-safe in-memory cache server with HTTP API interface, built in C++. This cache engine implements LRU (Least Recently Used) eviction policy with automatic TTL (Time-To-Live) expiration support.
+A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU eviction, per-key expiration and write-ahead logging.
 
 ## Table of Contents
 - [Features](#features)
@@ -11,12 +11,14 @@ A high-performance, thread-safe in-memory cache server with HTTP API interface, 
 - [API Endpoints](#api-endpoints)
 - [Building the Project](#building-the-project)
 - [Usage](#usage)
+- [HTTP benchmark](#http-benchmark)
 - [Technical Specifications](#technical-specifications)
 
 ## Features
 
 - **Thread-Safe Operations**: All cache operations are protected with mutex locks for concurrent access
-- **LRU Eviction Policy**: Automatically evicts least recently used items when capacity is reached
+- **LFU Eviction Policy**: Evicts the least frequently used key, breaking ties by recency
+- **Metrics**: Inspect hits, misses, hit ratio, evictions, expirations and occupancy at `/metrics`
 - **TTL (Time-To-Live)**: Per-key expiration with a five-minute default
 - **HTTP REST API**: Easy-to-use REST API for cache operations
 - **JSON Support**: Store and retrieve any JSON-serializable data
@@ -33,7 +35,7 @@ The MemKV is built on a layered architecture:
 ├─────────────────────────────────┤
 │      Cache Manager              │  ← Business Logic
 ├─────────────────────────────────┤
-│  LRU + TTL + Thread Safety      │  ← Core Features
+│  LFU + TTL + Thread Safety      │  ← Core Features
 ├─────────────────────────────────┤
 │   Data Structures (STL)         │  ← Storage Layer
 └─────────────────────────────────┘
@@ -43,7 +45,7 @@ The MemKV is built on a layered architecture:
 
 ### 1. **Design Phase**
 - Identified core requirements: fast access, automatic eviction, expiration, and thread safety
-- Chose LRU as the eviction strategy for optimal cache hit rates
+- Track access frequency to retain frequently requested keys
 - Decided on HTTP REST API for platform-independent access
 - Selected JSON for flexible data storage
 
@@ -52,19 +54,18 @@ The MemKV is built on a layered architecture:
 #### Cache Storage
 - **`std::unordered_map<std::string, json>`**: O(1) average-case lookup for cache entries
 - **`std::unordered_map<std::string, time_point>`**: Tracks expiration times for each key
-- **`std::list<std::string>`**: Maintains LRU order (doubly-linked list for O(1) insertion/deletion)
-- **`std::unordered_map<std::string, iterator>`**: Maps keys to their position in LRU list for O(1) access
+- Each frequency has a list of keys in recency order. A map stores the list iterator for each key, and an ordered set tracks the active frequencies.
 
 #### Synchronization
 - **`std::mutex`**: Ensures thread-safe operations across all cache methods
 
 ### 3. **Algorithm Implementation**
 
-#### LRU Cache Algorithm
+#### LFU Cache Algorithm
 ```
-1. On GET/SET: Move accessed key to front of LRU list
-2. On capacity overflow: Remove key from back of list (least recently used)
-3. Maintain O(1) access time using iterator mapping
+1. On each successful GET or SET, increment the key's frequency.
+2. Move the key to the front of its new frequency list.
+3. When full, evict the oldest key in the lowest frequency list before inserting a new key.
 ```
 
 #### TTL Management
@@ -116,13 +117,13 @@ The `Cache` class is the core component with the following key methods:
 **`void set(const std::string &key, const json &value)`**
 - Stores a key-value pair in the cache
 - Resets expiration using the requested TTL or the five-minute default
-- Updates LRU order (moves to front)
+- Updates frequency and recency
 - Triggers eviction if capacity exceeded
 
 **`std::optional<json> get(const std::string &key)`**
 - Retrieves value for given key
 - Returns `std::nullopt` if key doesn't exist or has expired
-- Updates LRU order on successful retrieval
+- Updates frequency and recency on successful retrieval
 
 **`bool del(const std::string& key, std::int8_t mode)`**
 - Removes the key and returns whether a live value existed
@@ -137,11 +138,11 @@ The `Cache` class is the core component with the following key methods:
 - Checks if a key has passed its expiration time
 
 **`void touchKey(const std::string &key)`**
-- Moves key to front of LRU list
+- Moves the key to the front of the next frequency list
 - Updates iterator mapping
 
-**`void evictIfNeeded()`**
-- Removes least recently used entries when cache exceeds max_size
+**`std::string leastFrequentKey() const`**
+- Selects the next LFU eviction victim
 
 ### TTL Cleaner Thread
 
@@ -154,6 +155,7 @@ The server provides a simple REST API:
 - **GET /get**: Retrieve cache entry
 - **DELETE /delete**: Remove a cache entry
 - **GET /health**: Check server health status and uptime
+- **GET /metrics**: Read cache counters and current size
 
 ## API Endpoints
 
@@ -167,6 +169,28 @@ Check the health and uptime of the cache server.
   "uptime_seconds": 42
 }
 ```
+
+### GET /metrics
+
+```bash
+curl http://localhost:8080/metrics
+```
+
+```json
+{
+  "hits": 80,
+  "misses": 20,
+  "hit_ratio": 0.8,
+  "evictions": 4,
+  "expirations": 3,
+  "size": 92,
+  "capacity": 100
+}
+```
+
+Counters start at zero on each launch. Recovered keys contribute to `size`. Only valid GET lookups contribute to `hit_ratio`, calculated as hits divided by total lookups, or zero before the first lookup. Reading an expired key counts as a miss. Each expired key counts once, whether discovered by a request or by background cleanup. Explicit deletes leave the eviction counter unchanged.
+
+The endpoint checks expiration before reporting the live entry count. This scan holds the cache lock and takes time proportional to the number of entries.
 
 ### POST /set
 Supply a nonempty string `key` and any JSON `value`, including `null`. Optional `ttl_seconds` accepts whole numbers from 1 through 2147483647. Each write resets the TTL to the supplied duration or 300 seconds when omitted.
@@ -280,14 +304,32 @@ curl 'http://localhost:8080/get?key=user%3A1'
 curl -X DELETE 'http://localhost:8080/delete?key=user%3A1'
 ```
 
+## HTTP benchmark
+
+Run from the project root after building in Release mode. The Python 3 script launches a fresh server on an available port with a temporary WAL for each row. It checks the responses and verifies GET counts against `/metrics`.
+
+```bash
+python3 benchmarks/http_benchmark.py build/cache_server --requests 40000 --clients 1 4 8
+```
+
+Each client is a separate Python process with one outstanding request and HTTP connection reuse. Each run preloads 64 keys with integer values and warms up with 100 GETs per client. The timed workload cycles through those keys with either all GET hits or 80% GET hits and 20% SET overwrites. Writes use the default asynchronous WAL. Latencies include the loopback HTTP round trip and client-side JSON decoding.
+
+Sample results on an Intel Core Ultra 7 255H, Ubuntu under WSL2, GCC 15.2 with `-O3` and Python 3.14.4. Each cell gives the median of three runs of 40,000 timed requests per row. The client and server shared the same machine.
+
+| Workload | Clients | Requests/s | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET | 1 | 10,219 | 0.080 | 0.176 | 0.266 |
+| GET | 4 | 34,848 | 0.108 | 0.171 | 0.226 |
+| GET | 8 | 60,909 | 0.124 | 0.176 | 0.239 |
+| 80/20 | 1 | 9,593 | 0.092 | 0.182 | 0.267 |
+| 80/20 | 4 | 32,690 | 0.114 | 0.184 | 0.247 |
+| 80/20 | 8 | 57,222 | 0.132 | 0.199 | 0.258 |
+
 ## Technical Specifications
 
 ### Performance Characteristics
-- **Set Operation**: O(1) average case
-- **Get Operation**: O(1) average case
-- **Delete Operation**: O(1) average case
-- **Eviction**: O(1) per eviction
-- **TTL Cleanup**: O(n) where n = number of entries (runs every 1 second)
+- Hash lookups average O(1). LFU bookkeeping can take O(log f) per operation for f distinct frequencies. JSON copying and serialization also depend on payload size.
+- The cleaner and metrics endpoint scan all n entries. Expiring keys also requires removing them from the LFU index.
 
 ### Capacity & Limits
 - **Default Max Size**: 100 entries (configurable via constructor)
@@ -309,7 +351,7 @@ curl -X DELETE 'http://localhost:8080/delete?key=user%3A1'
 Potential improvements for the cache engine:
 
 1. **Additional Eviction Policies**: FIFO
-2. **Metrics & Monitoring**: Hit/miss rates, memory usage
+2. **Memory accounting**: Track the bytes occupied by cached values
 3. **Batch Operations**: Set/get multiple keys in one request
 4. **Read-Write Locks**: Improve concurrent read performance
 5. **Memory Pooling**: Reduce allocation overhead

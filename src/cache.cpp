@@ -36,36 +36,35 @@ void Cache::set(const std::string& key, const json& value, std::int8_t mode,
     const auto deadlineMs = expiresAtMs.value_or(nowMs + duration_cast<milliseconds>(ttl).count());
     if (deadlineMs <= nowMs) {
         // An expired overwrite still supersedes an earlier value for this key.
-        eraseUnlocked(key);
+        eraseUnlocked(key, Removal::Replay);
         return;
     }
     const auto remaining = std::min(duration_cast<milliseconds>(maxTTL), milliseconds(deadlineMs - nowMs));
 
-    if (isExpired(key)) eraseUnlocked(key);
+    if (isExpired(key)) eraseUnlocked(key, mode == 0 ? Removal::Expiration : Removal::Replay);
     std::optional<std::string> evicted;
     if (cache_map.size() >= max_size && cache_map.find(key) == cache_map.end()) {
         evicted = leastFrequentKey();
     }
     if (mode == 0) wal.logSet(key, value, evicted, deadlineMs);
-    if (evicted) eraseUnlocked(*evicted);
+    if (evicted) eraseUnlocked(*evicted, mode == 0 ? Removal::Eviction : Removal::Replay);
 
     cache_map[key] = value;
     expiration_map[key] = start + remaining;
     touchKey(key);
 }
 
-std::optional<json> Cache::get ( const std::string &key){
-    std::lock_guard<std::mutex> lock(mtx) ;     
-    auto it = cache_map.find(key) ; 
-    if(it == cache_map.end()) return std::nullopt ;
-    if (isExpired(key)) {
-        eraseUnlocked(key);
+std::optional<json> Cache::get(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache_map.find(key);
+    if (it == cache_map.end() || isExpired(key)) {
+        if (it != cache_map.end()) eraseUnlocked(key, Removal::Expiration);
+        ++counters.misses;
         return std::nullopt;
     }
-    touchKey(key) ;
-    return it->second ;
-    
-
+    touchKey(key);
+    ++counters.hits;
+    return it->second;
 }
 
 bool Cache::del(const std::string& key, std::int8_t mode) {
@@ -73,11 +72,15 @@ bool Cache::del(const std::string& key, std::int8_t mode) {
     if (cache_map.find(key) == cache_map.end()) return false;
     const bool live = !isExpired(key);
     if (mode == 0 && live) wal.logDel(key);
-    eraseUnlocked(key);
+    const auto reason = live ? Removal::Delete : Removal::Expiration;
+    eraseUnlocked(key, mode == 0 ? reason : Removal::Replay);
     return live;
 }
 
-void Cache::eraseUnlocked(const std::string& key) {
+void Cache::eraseUnlocked(const std::string& key, Removal reason) {
+    if (reason == Removal::Eviction && isExpired(key)) reason = Removal::Expiration;
+    if (reason == Removal::Expiration) ++counters.expirations;
+    if (reason == Removal::Eviction) ++counters.evictions;
     cache_map.erase(key);
     expiration_map.erase(key);
 
@@ -98,30 +101,28 @@ void Cache::eraseUnlocked(const std::string& key) {
 
 void Cache::ttlExpire() {
     std::lock_guard<std::mutex> lock(mtx);
-    for (auto it = expiration_map.begin(); it != expiration_map.end(); ) {
-        if (isExpired(it->first)) {
-            const std::string key = it->first;
-            if (freq.find(key) != freq.end()) {
-                int frequency = freq[key] ;
-                auto fit = flist.find(frequency);
-                if (fit != flist.end()) {
-                    fit->second.erase(itlist[key]);
+    expireUnlocked();
+}
 
-                    if (fit->second.empty()) {
-                        flist.erase(frequency);
-                        freqSet.erase(frequency);
-                    }
-                }
-                freq.erase(key);
-                itlist.erase(key);
-            }
-            cache_map.erase(key);
-            it = expiration_map.erase(it);
-
-        } else {
-            ++it;
+void Cache::expireUnlocked() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = expiration_map.begin(); it != expiration_map.end();) {
+        const auto current = it++;
+        if (current->second <= now) {
+            const auto key = current->first;
+            eraseUnlocked(key, Removal::Expiration);
         }
     }
+}
+
+CacheMetrics Cache::metrics() {
+    std::lock_guard<std::mutex> lock(mtx);
+    // A scrape between cleaner ticks should report only live keys.
+    expireUnlocked();
+    auto snapshot = counters;
+    snapshot.size = cache_map.size();
+    snapshot.capacity = max_size;
+    return snapshot;
 }
 
 void Cache::touchKey(const std::string &key) {
@@ -165,6 +166,6 @@ void Cache::LFUevict() {
     if (!freqSet.empty()) {
         const auto key = leastFrequentKey();
         wal.logDel(key);
-        eraseUnlocked(key);
+        eraseUnlocked(key, Removal::Eviction);
     }
 }

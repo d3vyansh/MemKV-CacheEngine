@@ -117,6 +117,14 @@ void registerRoutes(httplib::Server& server, Cache& cache) {
         return Result::Unhandled;
     });
 
+    server.Get("/metrics", [&cache](const Request&, Response& res) {
+        const auto stats = cache.metrics();
+        respond(res, 200, {{"hits", stats.hits}, {"misses", stats.misses},
+                           {"hit_ratio", stats.hitRatio()}, {"evictions", stats.evictions},
+                           {"expirations", stats.expirations}, {"size", stats.size},
+                           {"capacity", stats.capacity}});
+    });
+
     const auto start = std::chrono::steady_clock::now();
     server.Get("/health", [start](const Request&, Response& res) {
         const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -133,6 +141,8 @@ void registerRoutes(httplib::Server& server, Cache& cache) {
 void start_server(Cache& cache) {
     const int port = serverPort();
     httplib::Server server;
+    // Send small JSON bodies promptly after the headers on keep-alive connections.
+    server.set_tcp_nodelay(true);
     registerRoutes(server, cache);
     // The library defaults to SO_REUSEPORT on Linux, which can split traffic
     // between independent caches listening on the same port.

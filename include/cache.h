@@ -4,12 +4,28 @@
 #include <mutex>
 #include "json.hpp"
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <list>
 #include <limits>
 #include <set>
 #include "wal.h"
 using json = nlohmann::json;
+
+struct CacheMetrics {
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t expirations = 0;
+    std::size_t size = 0;
+    std::size_t capacity = 0;
+
+    double hitRatio() const {
+        const auto reads = hits + misses;
+        return reads == 0 ? 0.0 : static_cast<double>(hits) / reads;
+    }
+};
+
 class Cache {
     private: 
         std::unordered_map<std::string, json> cache_map;
@@ -23,12 +39,15 @@ class Cache {
         std:: unordered_map<std::string, std::list<std::string> ::iterator> itlist ; 
         std:: set<std::int32_t> freqSet ; 
         WAL wal ;
+        CacheMetrics counters;
 
         //std::int32_t min_freq ; 
 
         bool isExpired(const std::string &key);
         void touchKey(const std::string &key);
-        void eraseUnlocked(const std::string& key);
+        enum class Removal { Delete, Eviction, Expiration, Replay };
+        void eraseUnlocked(const std::string& key, Removal reason);
+        void expireUnlocked();
         std::string leastFrequentKey() const;
 
     public:
@@ -45,6 +64,7 @@ class Cache {
         std::optional<json> get( const std::string &key  ) ; 
         bool del(const std::string& key, std::int8_t mode);
         void ttlExpire() ; 
+        CacheMetrics metrics();
         void LFUevict() ; 
 
     //    std::unordered_map<std::string, std::chrono::steady_clock::time_point> get_exp_map(); 

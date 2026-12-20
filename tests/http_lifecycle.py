@@ -60,6 +60,9 @@ def check_server(directory, port):
     assert invalid.returncode == 1 and b"PORT" in invalid.stderr
 
     with running_server(directory, port, signal.SIGINT):
+        initial = request(port, "GET", "/metrics", 200)
+        assert initial == {"hits": 0, "misses": 0, "hit_ratio": 0, "evictions": 0,
+                           "expirations": 0, "size": 0, "capacity": 100}
         with tempfile.TemporaryDirectory() as other:
             duplicate = subprocess.run([SERVER], cwd=other, env=dict(os.environ, PORT=str(port)),
                                        capture_output=True, timeout=4)
@@ -90,13 +93,21 @@ def check_server(directory, port):
         assert request(port, "GET", "/get?key=refreshed", 200)["value"] == 2
         request(port, "DELETE", "/delete", 200, {"key": "refreshed"})
         request(port, "POST", "/set", 200, {"key": "long", "value": 2, "ttl_seconds": 600})
+        stats = request(port, "GET", "/metrics", 200)
+        assert stats == dict(initial, hits=4, misses=2, hit_ratio=4 / 6, expirations=1, size=1)
+        assert request(port, "GET", "/metrics", 200) == stats
 
     last = json.loads((Path(directory) / "wal.log").read_text().splitlines()[-1])
     assert last["key"] == "long" and last["expires_at_ms"] > (time.time() + 590) * 1000
     with running_server(directory, port, signal.SIGTERM):
+        assert request(port, "GET", "/metrics", 200) == dict(initial, size=1)
         request(port, "GET", "/get?key=a%20b", 404)
         request(port, "GET", "/get?key=short", 404)
         assert request(port, "GET", "/get?key=long", 200)["value"] == 2
+        for index in range(initial["capacity"]):
+            request(port, "POST", "/set", 200, {"key": str(index), "value": index})
+        stats = request(port, "GET", "/metrics", 200)
+        assert stats == dict(initial, hits=1, misses=2, hit_ratio=1 / 3, size=100, evictions=1)
 
 
 if __name__ == "__main__":
