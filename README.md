@@ -16,7 +16,8 @@ A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU evic
 
 ## Features
 
-- **Thread-Safe Operations**: All cache operations are protected with mutex locks for concurrent access
+- **Sharding**: 16 independently locked shards share a global capacity and LFU policy
+- **WAL compaction**: The background worker periodically replaces the write history with a snapshot of live entries
 - **LFU Eviction Policy**: Evicts the least frequently used key, breaking ties by recency
 - **Metrics**: Inspect hits, misses, hit ratio, evictions, expirations and occupancy at `/metrics`
 - **TTL (Time-To-Live)**: Per-key expiration with a five-minute default
@@ -52,20 +53,19 @@ The MemKV is built on a layered architecture:
 ### 2. **Data Structure Selection**
 
 #### Cache Storage
-- **`std::unordered_map<std::string, json>`**: O(1) average-case lookup for cache entries
-- **`std::unordered_map<std::string, time_point>`**: Tracks expiration times for each key
-- Each frequency has a list of keys in recency order. A map stores the list iterator for each key, and an ordered set tracks the active frequencies.
+- Each shard has a hash table of entries. Each entry stores its JSON value, monotonic expiration time, absolute deadline and LFU rank.
+- An ordered map in each shard sorts keys by frequency, then by the sequence number of the last access.
 
 #### Synchronization
-- **`std::mutex`**: Ensures thread-safe operations across all cache methods
+- Each shard owns a mutex and counters. A shared atomic sequence number orders accesses across shards.
 
 ### 3. **Algorithm Implementation**
 
 #### LFU Cache Algorithm
 ```
 1. On each successful GET or SET, increment the key's frequency.
-2. Move the key to the front of its new frequency list.
-3. When full, evict the oldest key in the lowest frequency list before inserting a new key.
+2. Update its position in the shard's ordered map.
+3. When full, compare the lowest rank from each shard and evict the global minimum.
 ```
 
 #### TTL Management
@@ -76,10 +76,9 @@ The MemKV is built on a layered architecture:
 ```
 
 ### 4. **Thread Safety Strategy**
-- Single mutex (`mtx`) protects all shared data structures
-- Lock guard pattern (`std::lock_guard`) ensures automatic lock release
-- All public methods acquire lock before any operation
-- Private helper methods assume caller holds the lock
+- Reads, overwrites and deletes lock the shard selected by the key's hash.
+- New keys, explicit LFU eviction, metrics and snapshots lock all shards in index order. This keeps capacity global even when keys cluster in one shard.
+- The TTL cleaner scans one shard at a time. The WAL worker writes queued records in order on a separate thread.
 
 ### 5. **HTTP Server Integration**
 - Used **cpp-httplib** for lightweight HTTP server implementation
@@ -114,7 +113,7 @@ The `Cache` class is the core component with the following key methods:
 
 #### Public Methods
 
-**`void set(const std::string &key, const json &value)`**
+**`Cache::set`**
 - Stores a key-value pair in the cache
 - Resets expiration using the requested TTL or the five-minute default
 - Updates frequency and recency
@@ -132,17 +131,8 @@ The `Cache` class is the core component with the following key methods:
 - Scans all entries and removes expired ones
 - Called periodically by background thread
 
-#### Private Methods
-
-**`bool isExpired(const std::string &key)`**
-- Checks if a key has passed its expiration time
-
-**`void touchKey(const std::string &key)`**
-- Moves the key to the front of the next frequency list
-- Updates iterator mapping
-
-**`std::string leastFrequentKey() const`**
-- Selects the next LFU eviction victim
+**`void compact()`**
+- Queues a snapshot of live keys in the same order as other writes. The WAL worker finishes pending work on clean shutdown.
 
 ### TTL Cleaner Thread
 
@@ -190,7 +180,7 @@ curl http://localhost:8080/metrics
 
 Counters start at zero on each launch. Recovered keys contribute to `size`. Only valid GET lookups contribute to `hit_ratio`, calculated as hits divided by total lookups, or zero before the first lookup. Reading an expired key counts as a miss. Each expired key counts once, whether discovered by a request or by background cleanup. Explicit deletes leave the eviction counter unchanged.
 
-The endpoint checks expiration before reporting the live entry count. This scan holds the cache lock and takes time proportional to the number of entries.
+The endpoint checks expiration before reporting the live entry count. This scan holds all shard locks and takes time proportional to the number of entries.
 
 ### POST /set
 Supply a nonempty string `key` and any JSON `value`, including `null`. Optional `ttl_seconds` accepts whole numbers from 1 through 2147483647. Each write resets the TTL to the supplied duration or 300 seconds when omitted.
@@ -285,6 +275,14 @@ MemKV removes an incomplete final write that lacks a newline. It preserves a com
 
 The server acknowledges writes when they enter the WAL queue. A crash can lose recent writes that have yet to reach disk.
 
+### WAL compaction
+
+The cleaner checks for at least 1 MiB of log growth once per second. The existing file size counts toward the first check. MemKV briefly locks all shards to copy the live values, absolute deadlines, frequencies and access order into the WAL queue. This temporarily uses memory proportional to the live data.
+
+The writer stages one JSON SET per live key in `wal.log.tmp`, oldest access first. After closing the completed file it atomically replaces `wal.log`, then appends writes queued after the snapshot. Recovery reads only `wal.log`, so a partial staging file is ignored. Compaction preserves LFU order at snapshot time. Later reads affect live frequencies until the next snapshot.
+
+In a local test, 20,000 writes to 64 integer keys compacted from 1,485,760 bytes to 5,366 bytes. A forced process stop after a subsequent write recovered all 64 expected values.
+
 ### Example Usage with curl
 
 **Set a value:**
@@ -316,19 +314,21 @@ Each client is a separate Python process with one outstanding request and HTTP c
 
 Sample results on an Intel Core Ultra 7 255H, Ubuntu under WSL2, GCC 15.2 with `-O3` and Python 3.14.4. Each cell gives the median of three runs of 40,000 timed requests per row. The client and server shared the same machine.
 
-| Workload | Clients | Requests/s | p50 (ms) | p95 (ms) | p99 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GET | 1 | 10,219 | 0.080 | 0.176 | 0.266 |
-| GET | 4 | 34,848 | 0.108 | 0.171 | 0.226 |
-| GET | 8 | 60,909 | 0.124 | 0.176 | 0.239 |
-| 80/20 | 1 | 9,593 | 0.092 | 0.182 | 0.267 |
-| 80/20 | 4 | 32,690 | 0.114 | 0.184 | 0.247 |
-| 80/20 | 8 | 57,222 | 0.132 | 0.199 | 0.258 |
+The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show the sharded build. These workloads exercise reads and overwrites of existing keys. The separate log compaction test above used a larger write history.
+
+| Workload | Clients | Baseline req/s | Sharded req/s | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET | 1 | 10,219 | 10,789 | 0.076 | 0.160 | 0.234 |
+| GET | 4 | 34,848 | 36,475 | 0.105 | 0.158 | 0.207 |
+| GET | 8 | 60,909 | 60,324 | 0.127 | 0.176 | 0.218 |
+| 80/20 | 1 | 9,593 | 10,253 | 0.089 | 0.157 | 0.236 |
+| 80/20 | 4 | 32,690 | 35,117 | 0.108 | 0.162 | 0.207 |
+| 80/20 | 8 | 57,222 | 58,876 | 0.130 | 0.183 | 0.227 |
 
 ## Technical Specifications
 
 ### Performance Characteristics
-- Hash lookups average O(1). LFU bookkeeping can take O(log f) per operation for f distinct frequencies. JSON copying and serialization also depend on payload size.
+- Hash lookups average O(1). LFU bookkeeping takes O(log m) for m entries in the selected shard. JSON copying and serialization also depend on payload size.
 - The cleaner and metrics endpoint scan all n entries. Expiring keys also requires removing them from the LFU index.
 
 ### Capacity & Limits
@@ -338,8 +338,7 @@ Sample results on an Intel Core Ultra 7 255H, Ubuntu under WSL2, GCC 15.2 with `
 
 ### Thread Safety
 - All public operations are thread-safe
-- Single mutex protects all shared state
-- Lock-free reads are not implemented (future optimization)
+- Each GET updates its shard's LFU index under the shard lock.
 
 ### Dependencies
 - **cpp-httplib**: Header-only HTTP server library

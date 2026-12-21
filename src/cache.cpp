@@ -1,171 +1,203 @@
 #include "cache.h"
-#include <algorithm>
-#include <iostream>
-#include <chrono>
-#include <optional>
-#include "json.hpp"
-#include <mutex>
-#include <stdexcept>
-#include "wal.h"
-using json = nlohmann::json;
 
-bool Cache::isExpired(const std:: string &key){
-    // This method assumes the mutex is already locked by the caller
-    auto it = expiration_map.find(key);
-    if(it != expiration_map.end()){
-        auto now = std::chrono::steady_clock::now();
-        if(now >= it->second){
-            return true;
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <utility>
+
+Cache::Shard& Cache::shardFor(const std::string& key) {
+    return shards[std::hash<std::string>{}(key) % shardCount];
+}
+
+Cache::AllLocks Cache::lockAll() {
+    AllLocks locks;
+    for (std::size_t i = 0; i < shards.size(); ++i) {
+        locks[i] = std::unique_lock<std::mutex>(shards[i].mutex);
+    }
+    return locks;
+}
+
+std::size_t Cache::sizeUnlocked() const {
+    std::size_t total = 0;
+    for (const auto& shard : shards) total += shard.entries.size();
+    return total;
+}
+
+Cache::Shard* Cache::victimShard() {
+    Shard* victim = nullptr;
+    for (auto& shard : shards) {
+        if (shard.ranking.empty()) continue;
+        if (!victim || shard.ranking.begin()->first < victim->ranking.begin()->first) {
+            victim = &shard;
         }
     }
-    return false;
+    return victim;
+}
+
+void Cache::touch(Shard& shard, Entry& entry) {
+    auto node = shard.ranking.extract(entry.rank);
+    if (entry.rank.first < std::numeric_limits<std::uint64_t>::max()) ++entry.rank.first;
+    entry.rank.second = accessOrder.fetch_add(1, std::memory_order_relaxed);
+    node.key() = entry.rank;
+    shard.ranking.insert(std::move(node));
+}
+
+void Cache::Shard::erase(Iterator it, Removal reason) {
+    if (reason == Removal::Expiration) ++counters.expirations;
+    if (reason == Removal::Eviction) ++counters.evictions;
+    ranking.erase(it->second.rank);
+    entries.erase(it);
+}
+
+void Cache::Shard::expire(Clock::time_point now) {
+    for (auto it = entries.begin(); it != entries.end();) {
+        const auto current = it++;
+        if (current->second.expires <= now) erase(current, Removal::Expiration);
+    }
 }
 
 void Cache::set(const std::string& key, const json& value, std::int8_t mode,
-                std::optional<std::int64_t> expiresAtMs, std::chrono::seconds ttl) {
+                std::optional<std::int64_t> expiresAtMs, std::chrono::seconds ttl,
+                std::uint64_t initialFrequency) {
     using namespace std::chrono;
     if (ttl <= seconds::zero() || ttl > maxTTL) {
         throw std::invalid_argument("TTL is out of range");
     }
-    std::lock_guard<std::mutex> lock(mtx);
-    if (max_size == 0) return;
+    if (capacity == 0) return;
 
-    // Persist wall time across restarts, then measure the remaining TTL monotonically.
-    const auto start = steady_clock::now();
+    auto& shard = shardFor(key);
+    std::unique_lock<std::mutex> local(shard.mutex);
+    AllLocks all;
+    if (shard.entries.find(key) == shard.entries.end()) {
+        // Admission must see global capacity. Drop the local lock before taking
+        // all shards in index order, then recheck in case another writer won.
+        local.unlock();
+        all = lockAll();
+    }
+    auto existing = shard.entries.find(key);
+    const bool replay = mode != 0;
+    const auto now = Clock::now();
     const auto nowMs = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     const auto deadlineMs = expiresAtMs.value_or(nowMs + duration_cast<milliseconds>(ttl).count());
     if (deadlineMs <= nowMs) {
-        // An expired overwrite still supersedes an earlier value for this key.
-        eraseUnlocked(key, Removal::Replay);
+        if (existing != shard.entries.end()) shard.erase(existing, Removal::Replay);
         return;
     }
     const auto remaining = std::min(duration_cast<milliseconds>(maxTTL), milliseconds(deadlineMs - nowMs));
-
-    if (isExpired(key)) eraseUnlocked(key, mode == 0 ? Removal::Expiration : Removal::Replay);
-    std::optional<std::string> evicted;
-    if (cache_map.size() >= max_size && cache_map.find(key) == cache_map.end()) {
-        evicted = leastFrequentKey();
+    if (existing != shard.entries.end()) {
+        if (!replay) wal.logSet(key, value, std::nullopt, deadlineMs);
+        auto& entry = existing->second;
+        if (entry.expires <= now) {
+            if (!replay) ++shard.counters.expirations;
+            shard.ranking.erase(entry.rank);
+            entry.rank = {initialFrequency, accessOrder.fetch_add(1, std::memory_order_relaxed)};
+            shard.ranking.emplace(entry.rank, key);
+        } else {
+            touch(shard, entry);
+        }
+        entry.value = value;
+        entry.expires = now + remaining;
+        entry.deadlineMs = deadlineMs;
+        return;
     }
-    if (mode == 0) wal.logSet(key, value, evicted, deadlineMs);
-    if (evicted) eraseUnlocked(*evicted, mode == 0 ? Removal::Eviction : Removal::Replay);
 
-    cache_map[key] = value;
-    expiration_map[key] = start + remaining;
-    touchKey(key);
+    Shard* victim = nullptr;
+    std::optional<std::string> evicted;
+    if (sizeUnlocked() >= capacity) {
+        victim = victimShard();
+        evicted = victim->ranking.begin()->second;
+    }
+    if (!replay) wal.logSet(key, value, evicted, deadlineMs);
+    if (victim) {
+        auto it = victim->entries.find(*evicted);
+        const auto reason = it->second.expires <= now ? Removal::Expiration : Removal::Eviction;
+        victim->erase(it, replay ? Removal::Replay : reason);
+    }
+
+    Rank rank{initialFrequency, accessOrder.fetch_add(1, std::memory_order_relaxed)};
+    shard.entries.emplace(key, Entry{value, now + remaining, deadlineMs, rank});
+    shard.ranking.emplace(rank, key);
 }
 
 std::optional<json> Cache::get(const std::string& key) {
-    std::lock_guard<std::mutex> lock(mtx);
-    auto it = cache_map.find(key);
-    if (it == cache_map.end() || isExpired(key)) {
-        if (it != cache_map.end()) eraseUnlocked(key, Removal::Expiration);
-        ++counters.misses;
+    auto& shard = shardFor(key);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.entries.find(key);
+    if (it == shard.entries.end() || it->second.expires <= Clock::now()) {
+        if (it != shard.entries.end()) shard.erase(it, Removal::Expiration);
+        ++shard.counters.misses;
         return std::nullopt;
     }
-    touchKey(key);
-    ++counters.hits;
-    return it->second;
+    touch(shard, it->second);
+    ++shard.counters.hits;
+    return it->second.value;
 }
 
 bool Cache::del(const std::string& key, std::int8_t mode) {
-    std::lock_guard<std::mutex> lock(mtx);
-    if (cache_map.find(key) == cache_map.end()) return false;
-    const bool live = !isExpired(key);
+    auto& shard = shardFor(key);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.entries.find(key);
+    if (it == shard.entries.end()) return false;
+    const bool live = it->second.expires > Clock::now();
     if (mode == 0 && live) wal.logDel(key);
     const auto reason = live ? Removal::Delete : Removal::Expiration;
-    eraseUnlocked(key, mode == 0 ? reason : Removal::Replay);
+    shard.erase(it, mode == 0 ? reason : Removal::Replay);
     return live;
 }
 
-void Cache::eraseUnlocked(const std::string& key, Removal reason) {
-    if (reason == Removal::Eviction && isExpired(key)) reason = Removal::Expiration;
-    if (reason == Removal::Expiration) ++counters.expirations;
-    if (reason == Removal::Eviction) ++counters.evictions;
-    cache_map.erase(key);
-    expiration_map.erase(key);
-
-    if (freq.find(key) != freq.end()) {
-        int f = freq[key];
-
-        flist[f].erase(itlist[key]);
-
-        if (flist[f].empty()) {
-            flist.erase(f);
-            freqSet.erase(f);
-        }
-
-        freq.erase(key);
-        itlist.erase(key);
-    }
-}
-
 void Cache::ttlExpire() {
-    std::lock_guard<std::mutex> lock(mtx);
-    expireUnlocked();
-}
-
-void Cache::expireUnlocked() {
-    const auto now = std::chrono::steady_clock::now();
-    for (auto it = expiration_map.begin(); it != expiration_map.end();) {
-        const auto current = it++;
-        if (current->second <= now) {
-            const auto key = current->first;
-            eraseUnlocked(key, Removal::Expiration);
+    for (auto& shard : shards) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        shard.expire(Clock::now());
+    }
+    if (wal.needsCompaction()) {
+        try {
+            compact();
+        } catch (const std::exception& error) {
+            std::cerr << "Cannot queue WAL snapshot: " << error.what() << '\n';
         }
     }
 }
 
 CacheMetrics Cache::metrics() {
-    std::lock_guard<std::mutex> lock(mtx);
-    // A scrape between cleaner ticks should report only live keys.
-    expireUnlocked();
-    auto snapshot = counters;
-    snapshot.size = cache_map.size();
-    snapshot.capacity = max_size;
-    return snapshot;
-}
-
-void Cache::touchKey(const std::string &key) {
-    // if(lru_map.find(key) != lru_map.end()){
-    //     lru_list.erase(lru_map[key]) ; 
-    // }
-
-    // lru_list.push_front(key) ;
-    // lru_map[key] = lru_list.begin() ;
-    std::int32_t frequency = 0;
-
-    if (freq.find(key) != freq.end()) {
-        frequency = freq[key];
+    auto locks = lockAll();
+    const auto now = Clock::now();
+    CacheMetrics result;
+    result.capacity = capacity;
+    for (auto& shard : shards) {
+        shard.expire(now);
+        result.size += shard.entries.size();
+        result.hits += shard.counters.hits;
+        result.misses += shard.counters.misses;
+        result.evictions += shard.counters.evictions;
+        result.expirations += shard.counters.expirations;
     }
-
-    // remove from old freq bucket (if exists)
-    if (frequency != 0) {
-        auto it = flist.find(frequency);
-        if (it != flist.end()) {
-            it->second.erase(itlist[key]);
-
-            if (it->second.empty()) {
-                flist.erase(frequency);
-                freqSet.erase(frequency);
-            }
-        }
-    }
-    frequency++;
-    freq[key] = frequency;
-    flist[frequency].push_front(key);
-    freqSet.insert(frequency);
-    itlist[key] = flist[frequency].begin();
-}
-
-std::string Cache::leastFrequentKey() const {
-    return flist.at(*freqSet.begin()).back();
+    return result;
 }
 
 void Cache::LFUevict() {
-    std::lock_guard<std::mutex> lock(mtx);
-    if (!freqSet.empty()) {
-        const auto key = leastFrequentKey();
+    auto locks = lockAll();
+    if (auto* victim = victimShard()) {
+        const auto& key = victim->ranking.begin()->second;
+        auto it = victim->entries.find(key);
         wal.logDel(key);
-        eraseUnlocked(key, Removal::Eviction);
+        victim->erase(it, it->second.expires <= Clock::now() ? Removal::Expiration : Removal::Eviction);
     }
+}
+
+void Cache::compact() {
+    auto locks = lockAll();
+    const auto now = Clock::now();
+    WAL::Snapshot snapshot;
+    snapshot.reserve(sizeUnlocked());
+    for (auto& shard : shards) {
+        shard.expire(now);
+        for (const auto& [key, entry] : shard.entries) {
+            snapshot.push_back({key, entry.value, entry.deadlineMs, entry.rank.first, entry.rank.second});
+        }
+    }
+    // Queue the cut while all mutations are excluded. The WAL thread performs
+    // the file I/O, followed by any writes admitted after these locks release.
+    wal.compact(std::move(snapshot));
 }

@@ -52,10 +52,18 @@ void replay(Cache& cache, const json& record) {
         }
         expiresAtMs = expiry.get<std::int64_t>();
     }
+    std::uint64_t frequency = 1;
+    if (record.contains("frequency")) {
+        const auto& saved = record.at("frequency");
+        if (!saved.is_number_unsigned() || saved == 0) {
+            throw std::invalid_argument("invalid snapshot frequency");
+        }
+        frequency = saved.get<std::uint64_t>();
+    }
     if (record.contains("evicted")) {
         cache.del(record.at("evicted").get<std::string>(), 1);
     }
-    cache.set(key, value, 1, expiresAtMs);
+    cache.set(key, value, 1, expiresAtMs, Cache::defaultTTL, frequency);
 }
 }
 

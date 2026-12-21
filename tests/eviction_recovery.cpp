@@ -7,6 +7,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -148,6 +149,117 @@ void checkCorruptRecords() {
     }
 }
 
+void checkSnapshotRecovery() {
+    using namespace std::chrono;
+    const auto deadline = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count() + 60000;
+    std::ofstream("wal.log") << "SET removed 0\n";
+    {
+        Cache cache(3);
+        Recover(cache);
+        cache.del("removed", 0);
+        cache.set("hot", 1, 0, deadline);
+        cache.get("hot");
+        cache.set("older", 2, 0);
+        cache.set("newer", 3, 0);
+        cache.compact();
+    }
+
+    std::ifstream log("wal.log");
+    std::string line;
+    int records = 0;
+    while (std::getline(log, line)) {
+        const auto record = json::parse(line);
+        if (record.at("key") == "hot" &&
+            (record.at("frequency") != 2 || record.at("expires_at_ms") != deadline)) {
+            throw std::runtime_error("Snapshot changed frequency or deadline");
+        }
+        ++records;
+    }
+    log.close();
+    if (records != 3) throw std::runtime_error("Expected one record per live key");
+
+    // Simulate interruption while writing the next snapshot.
+    std::ofstream("wal.log.tmp") << R"({"op":"SET","key":"partial")";
+    {
+        Cache restored(3);
+        Recover(restored);
+        restored.set("next", 4, 0);
+        if (restored.get("older") || restored.get("hot") != json(1) ||
+            restored.get("newer") != json(3) || restored.get("next") != json(4)) {
+            throw std::runtime_error("Snapshot lost global LFU order or recency");
+        }
+        restored.compact();
+        restored.del("hot", 0);
+        restored.set("next", 5, 0);
+    }
+    Cache again(3);
+    Recover(again);
+    if (again.get("hot") || again.get("next") != json(5) || again.metrics().size != 2) {
+        throw std::runtime_error("Lost writes queued after a snapshot");
+    }
+}
+
+void checkAutomaticCompaction() {
+    std::ofstream("wal.log").close();
+    {
+        Cache cache;
+        cache.set("large", std::string(1024 * 1024, 'x'), 0);
+        cache.set("large", 7, 0);
+        cache.ttlExpire();
+    }
+    if (fs::file_size("wal.log") > 1024) throw std::runtime_error("Expected automatic compaction");
+    fs::create_directory("wal.log.tmp");
+    {
+        Cache cache;
+        Recover(cache);
+        cache.set("before", 8, 0);
+        cache.compact(); // The directory blocks staging. The old WAL must remain writable.
+        cache.set("after", 9, 0);
+    }
+    fs::remove("wal.log.tmp");
+    Cache restored;
+    Recover(restored);
+    if (restored.get("large") != json(7) || restored.get("before") != json(8) ||
+        restored.get("after") != json(9)) {
+        throw std::runtime_error("Failed compaction lost earlier or later writes");
+    }
+}
+
+void checkConcurrentSnapshots() {
+    std::ofstream("wal.log").close();
+    constexpr int workers = 8;
+    constexpr int capacity = 32;
+    std::vector<std::optional<json>> expected;
+    {
+        Cache cache(capacity);
+        std::vector<std::thread> writers;
+        for (int worker = 0; worker < workers; ++worker) {
+            writers.emplace_back([worker, &cache] {
+                for (int i = 0; i < 300; ++i) {
+                    const auto key = std::to_string((i * workers + worker) % 64);
+                    cache.set(key, i, 0);
+                    cache.get(key);
+                    if (i % 7 == 0) cache.del(key, 0);
+                    if (i % 100 == 50) cache.compact();
+                }
+            });
+        }
+        for (auto& writer : writers) writer.join();
+        const auto stats = cache.metrics();
+        if (stats.size > capacity || stats.hits + stats.misses != workers * 300 || !stats.evictions) {
+            throw std::runtime_error("Invalid cross-shard capacity or counters");
+        }
+        for (int i = 0; i < 64; ++i) expected.push_back(cache.get(std::to_string(i)));
+    }
+    Cache restored(capacity);
+    Recover(restored);
+    for (int i = 0; i < 64; ++i) {
+        if (restored.get(std::to_string(i)) != expected[i]) {
+            throw std::runtime_error("Concurrent snapshot diverged from live cache");
+        }
+    }
+}
+
 int main() {
     // Cache and Recover both use wal.log in the working directory.
     const auto original = fs::current_path();
@@ -165,11 +277,15 @@ int main() {
         checkExpiredOverwrite();
         checkTailRecovery();
         checkCorruptRecords();
+        checkSnapshotRecovery();
+        checkAutomaticCompaction();
+        checkConcurrentSnapshots();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;
     }
     fs::current_path(original);
+    fs::remove(scratch / "wal.log.tmp");
     fs::remove(scratch / "wal.log");
     fs::remove(scratch);
     return result;
