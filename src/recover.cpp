@@ -61,7 +61,14 @@ void replay(Cache& cache, const json& record) {
         frequency = saved.get<std::uint64_t>();
     }
     if (record.contains("evicted")) {
-        cache.del(record.at("evicted").get<std::string>(), 1);
+        const auto& evicted = record.at("evicted");
+        if (evicted.is_array()) {
+            // Decode every key before applying any part of a multi-key eviction.
+            const auto keys = evicted.get<std::vector<std::string>>();
+            for (const auto& victim : keys) cache.del(victim, 1);
+        } else {
+            cache.del(evicted.get<std::string>(), 1);
+        }
     }
     cache.set(key, value, 1, expiresAtMs, Cache::defaultTTL, frequency);
 }

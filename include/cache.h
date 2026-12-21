@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 using json = nlohmann::json;
 
@@ -22,6 +23,8 @@ struct CacheMetrics {
     std::uint64_t expirations = 0;
     std::size_t size = 0;
     std::size_t capacity = 0;
+    std::size_t usedBytes = 0;
+    std::size_t maxBytes = 0;
 
     double hitRatio() const {
         const auto reads = hits + misses;
@@ -31,12 +34,13 @@ struct CacheMetrics {
 
 class Cache {
 public:
-    Cache(std::size_t capacity = 100) : capacity(capacity), wal("wal.log") {}
+    Cache(std::size_t capacity = 100, std::size_t maxBytes = 0)
+        : capacity(capacity), maxBytes(maxBytes), wal("wal.log") {}
 
     static constexpr std::chrono::seconds defaultTTL{300};
     static constexpr std::chrono::seconds maxTTL{std::numeric_limits<std::int32_t>::max()};
 
-    void set(const std::string& key, const json& value, std::int8_t mode,
+    bool set(const std::string& key, const json& value, std::int8_t mode,
              std::optional<std::int64_t> expiresAtMs = std::nullopt,
              std::chrono::seconds ttl = defaultTTL, std::uint64_t initialFrequency = 1);
     std::optional<json> get(const std::string& key);
@@ -55,19 +59,25 @@ private:
         Clock::time_point expires;
         std::int64_t deadlineMs;
         Rank rank;
+        std::size_t bytes;
+        std::size_t heapIndex;
     };
 
     enum class Removal { Delete, Eviction, Expiration, Replay };
 
     struct Shard {
         std::mutex mutex;
-        std::unordered_map<std::string, Entry> entries;
+        using Entries = std::unordered_map<std::string, Entry>;
+        Entries entries;
+        // Node addresses survive unordered_map rehashes. Unlink before erasing.
+        std::vector<Entries::value_type*> deadlines;
         std::map<Rank, std::string> ranking;
         CacheMetrics counters;
 
-        using Iterator = decltype(entries)::iterator;
+        using Iterator = Entries::iterator;
+        void fixDeadline(std::size_t index);
         void erase(Iterator it, Removal reason);
-        void expire(Clock::time_point now);
+        void expire(Clock::time_point now, Removal reason = Removal::Expiration);
     };
 
     static constexpr std::size_t shardCount = 16;
@@ -76,11 +86,14 @@ private:
     std::array<Shard, shardCount> shards;
     std::atomic<std::uint64_t> accessOrder{0};
     const std::size_t capacity;
+    const std::size_t maxBytes;
     WAL wal;
 
     Shard& shardFor(const std::string& key);
     AllLocks lockAll();
     void touch(Shard& shard, Entry& entry);
     std::size_t sizeUnlocked() const;
+    std::vector<std::string> selectVictims(const std::string& key, std::size_t bytes,
+                                           std::size_t previousBytes) const;
     Shard* victimShard();
 };

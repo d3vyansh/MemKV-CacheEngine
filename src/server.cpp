@@ -79,7 +79,9 @@ void registerRoutes(httplib::Server& server, Cache& cache) {
             ttl = std::chrono::seconds(seconds.get<std::int64_t>());
         }
 
-        cache.set(key, body.at("value"), 0, std::nullopt, ttl);
+        if (!cache.set(key, body.at("value"), 0, std::nullopt, ttl)) {
+            return respond(res, 413, {{"status", "error"}, {"message", "Entry exceeds cache capacity"}});
+        }
         respond(res, 200, {{"status", "ok"}});
     });
 
@@ -122,7 +124,8 @@ void registerRoutes(httplib::Server& server, Cache& cache) {
         respond(res, 200, {{"hits", stats.hits}, {"misses", stats.misses},
                            {"hit_ratio", stats.hitRatio()}, {"evictions", stats.evictions},
                            {"expirations", stats.expirations}, {"size", stats.size},
-                           {"capacity", stats.capacity}});
+                           {"capacity", stats.capacity}, {"used_bytes", stats.usedBytes},
+                           {"max_bytes", stats.maxBytes}});
     });
 
     const auto start = std::chrono::steady_clock::now();

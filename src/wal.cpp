@@ -25,9 +25,10 @@ WAL::~WAL() {
 }
 
 void WAL::logSet(const std::string& key, const json& value,
-                 const std::optional<std::string>& evicted, std::int64_t expiresAtMs) {
+                 const std::vector<std::string>& evicted, std::int64_t expiresAtMs) {
     json record = {{"op", "SET"}, {"key", key}, {"value", value}, {"expires_at_ms", expiresAtMs}};
-    if (evicted) record["evicted"] = *evicted;
+    if (evicted.size() == 1) record["evicted"] = evicted.front();
+    if (evicted.size() > 1) record["evicted"] = evicted;
     enqueue(record.dump());
 }
 

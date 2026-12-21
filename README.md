@@ -24,7 +24,7 @@ A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU evic
 - **HTTP REST API**: Easy-to-use REST API for cache operations
 - **JSON Support**: Store and retrieve any JSON-serializable data
 - **Background TTL Cleaner**: Dedicated thread for periodic cleanup of expired entries
-- **Configurable Capacity**: Set maximum cache size (default: 100 entries)
+- **Capacity**: 100 entries by default, with an optional global payload budget in bytes
 
 ## Architecture
 
@@ -55,6 +55,7 @@ The MemKV is built on a layered architecture:
 #### Cache Storage
 - Each shard has a hash table of entries. Each entry stores its JSON value, monotonic expiration time, absolute deadline and LFU rank.
 - An ordered map in each shard sorts keys by frequency, then by the sequence number of the last access.
+- An indexed min-heap in each shard holds one deadline per key. An overwrite moves the existing deadline in the heap, and removal unlinks it immediately.
 
 #### Synchronization
 - Each shard owns a mutex and counters. A shared atomic sequence number orders accesses across shards.
@@ -65,20 +66,20 @@ The MemKV is built on a layered architecture:
 ```
 1. On each successful GET or SET, increment the key's frequency.
 2. Update its position in the shard's ordered map.
-3. When full, compare the lowest rank from each shard and evict the global minimum.
+3. Reclaim expired entries and evict the lowest-ranked live keys until both capacity limits are satisfied.
 ```
 
 #### TTL Management
 ```
 1. Set expiration on each write using ttl_seconds (default 300 seconds)
 2. Check expiration on GET operations
-3. Background thread runs every 1 second to clean expired entries
+3. Once per second, pop due deadlines from each shard until its earliest remaining deadline is in the future
 ```
 
 ### 4. **Thread Safety Strategy**
-- Reads, overwrites and deletes lock the shard selected by the key's hash.
-- New keys, explicit LFU eviction, metrics and snapshots lock all shards in index order. This keeps capacity global even when keys cluster in one shard.
-- The TTL cleaner scans one shard at a time. The WAL worker writes queued records in order on a separate thread.
+- Reads, deletes and same-size or smaller updates lock the shard selected by the key's hash.
+- New keys and updates that grow under an active byte limit lock all shards in index order. Explicit LFU eviction, metrics and snapshots use the same lock order.
+- The TTL cleaner checks one shard at a time. The WAL worker writes queued records in order on a separate thread.
 
 ### 5. **HTTP Server Integration**
 - Used **cpp-httplib** for lightweight HTTP server implementation
@@ -128,7 +129,7 @@ The `Cache` class is the core component with the following key methods:
 - Removes the key and returns whether a live value existed
 
 **`void ttlExpire()`**
-- Scans all entries and removes expired ones
+- Checks the earliest deadline in each shard and removes due entries
 - Called periodically by background thread
 
 **`void compact()`**
@@ -174,13 +175,15 @@ curl http://localhost:8080/metrics
   "evictions": 4,
   "expirations": 3,
   "size": 92,
-  "capacity": 100
+  "capacity": 100,
+  "used_bytes": 4812,
+  "max_bytes": 1048576
 }
 ```
 
 Counters start at zero on each launch. Recovered keys contribute to `size`. Only valid GET lookups contribute to `hit_ratio`, calculated as hits divided by total lookups, or zero before the first lookup. Reading an expired key counts as a miss. Each expired key counts once, whether discovered by a request or by background cleanup. Explicit deletes leave the eviction counter unchanged.
 
-The endpoint checks expiration before reporting the live entry count. This scan holds all shard locks and takes time proportional to the number of entries.
+The endpoint removes due entries before reporting live counts. `used_bytes` includes the UTF-8 bytes of each key and the compact JSON encoding of its value. `max_bytes` is the configured budget, with zero indicating no byte limit.
 
 ### POST /set
 Supply a nonempty string `key` and any JSON `value`, including `null`. Optional `ttl_seconds` accepts whole numbers from 1 through 2147483647. Each write resets the TTL to the supplied duration or 300 seconds when omitted.
@@ -225,6 +228,7 @@ Use `GET /get?key=user%3A123`. Existing clients can also send a JSON body such a
 Use `DELETE /delete?key=user%3A123` or supply the key in a JSON body. Deleting a live entry returns HTTP 200 with `{"status":"ok"}`. Missing and expired keys return HTTP 404.
 
 Invalid keys, malformed JSON, missing values and invalid TTLs return HTTP 400 with a JSON error message.
+An individual entry that exceeds the entire byte budget returns HTTP 413. The previous value and all other entries stay intact.
 
 ### Continuous Health Polling
 
@@ -266,6 +270,18 @@ With Visual Studio's multi-configuration generator, run `.\Release\cache_server.
 The default startup message is `Starting Cache Server on port 8080...`.
 
 Set `PORT` to an integer from 1 through 65535 to use a different port. An invalid or occupied port causes startup to exit with an error. Press Ctrl+C or send SIGTERM on Unix to stop accepting requests, finish active work, stop the cleaner and drain the WAL queue.
+
+### Limiting cached payload bytes
+
+Set `MEMKV_MAX_BYTES` to a nonnegative decimal integer. The example below starts MemKV with a 64 MiB budget from the Linux build directory.
+
+```bash
+MEMKV_MAX_BYTES=67108864 ./cache_server
+```
+
+Leaving the variable unset or setting it to zero disables the byte limit. The entry limit still applies. For example, the key `a` and the JSON string `"abc"` cost six bytes including the two JSON quotes. Process memory also includes JSON objects, indexes, allocator overhead, request buffers and the WAL queue.
+
+Growing a value protects that key from eviction. MemKV reclaims expired entries first, then records all necessary LFU victims in the same WAL record as the write. Recovery recalculates the byte counts under the current budget. When a smaller budget excludes a previously stored value, replay also removes any earlier version of that key.
 
 ### Recovery after a crash
 
@@ -314,7 +330,7 @@ Each client is a separate Python process with one outstanding request and HTTP c
 
 Sample results on an Intel Core Ultra 7 255H, Ubuntu under WSL2, GCC 15.2 with `-O3` and Python 3.14.4. Each cell gives the median of three runs of 40,000 timed requests per row. The client and server shared the same machine.
 
-The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show the sharded build. These workloads exercise reads and overwrites of existing keys. The separate log compaction test above used a larger write history.
+The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show the sharded build at `ad7e4fd`. These workloads exercise reads and overwrites of existing keys. The separate log compaction test above used a larger write history.
 
 | Workload | Clients | Baseline req/s | Sharded req/s | p50 (ms) | p95 (ms) | p99 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -329,10 +345,11 @@ The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show
 
 ### Performance Characteristics
 - Hash lookups average O(1). LFU bookkeeping takes O(log m) for m entries in the selected shard. JSON copying and serialization also depend on payload size.
-- The cleaner and metrics endpoint scan all n entries. Expiring keys also requires removing them from the LFU index.
+- Idle cleanup checks one deadline per shard. Inserting, updating or removing a deadline costs O(log m) for m entries in its shard.
 
 ### Capacity & Limits
 - **Default Max Size**: 100 entries (configurable via constructor)
+- **Payload budget**: `MEMKV_MAX_BYTES` or the second `Cache` constructor argument, default 0
 - **TTL Duration**: Configurable per write, default 300 seconds
 - **Cleanup Interval**: 1 second
 
@@ -350,12 +367,11 @@ The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show
 Potential improvements for the cache engine:
 
 1. **Additional Eviction Policies**: FIFO
-2. **Memory accounting**: Track the bytes occupied by cached values
-3. **Batch Operations**: Set/get multiple keys in one request
-4. **Read-Write Locks**: Improve concurrent read performance
-5. **Memory Pooling**: Reduce allocation overhead
-6. **Compression**: Compress large values
-7. **Distributed Cache**: Multi-node support with consistent hashing
+2. **Batch Operations**: Set/get multiple keys in one request
+3. **Read-Write Locks**: Improve concurrent read performance
+4. **Memory Pooling**: Reduce allocation overhead
+5. **Compression**: Compress large values
+6. **Distributed Cache**: Multi-node support with consistent hashing
 
 
 ## Author

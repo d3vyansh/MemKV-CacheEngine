@@ -31,8 +31,8 @@ def request(port, method, path, expected, body=None):
 
 
 @contextmanager
-def running_server(directory, port, stop_signal):
-    env = dict(os.environ, PORT=str(port))
+def running_server(directory, port, stop_signal, max_bytes=0):
+    env = dict(os.environ, PORT=str(port), MEMKV_MAX_BYTES=str(max_bytes))
     process = subprocess.Popen([SERVER], cwd=directory, env=env)
     try:
         for _ in range(100):
@@ -62,7 +62,8 @@ def check_server(directory, port):
     with running_server(directory, port, signal.SIGINT):
         initial = request(port, "GET", "/metrics", 200)
         assert initial == {"hits": 0, "misses": 0, "hit_ratio": 0, "evictions": 0,
-                           "expirations": 0, "size": 0, "capacity": 100}
+                           "expirations": 0, "size": 0, "capacity": 100,
+                           "used_bytes": 0, "max_bytes": 0}
         with tempfile.TemporaryDirectory() as other:
             duplicate = subprocess.run([SERVER], cwd=other, env=dict(os.environ, PORT=str(port)),
                                        capture_output=True, timeout=4)
@@ -94,20 +95,55 @@ def check_server(directory, port):
         request(port, "DELETE", "/delete", 200, {"key": "refreshed"})
         request(port, "POST", "/set", 200, {"key": "long", "value": 2, "ttl_seconds": 600})
         stats = request(port, "GET", "/metrics", 200)
-        assert stats == dict(initial, hits=4, misses=2, hit_ratio=4 / 6, expirations=1, size=1)
+        assert stats == dict(initial, hits=4, misses=2, hit_ratio=4 / 6,
+                             expirations=1, size=1, used_bytes=5)
         assert request(port, "GET", "/metrics", 200) == stats
 
     last = json.loads((Path(directory) / "wal.log").read_text().splitlines()[-1])
     assert last["key"] == "long" and last["expires_at_ms"] > (time.time() + 590) * 1000
     with running_server(directory, port, signal.SIGTERM):
-        assert request(port, "GET", "/metrics", 200) == dict(initial, size=1)
+        assert request(port, "GET", "/metrics", 200) == dict(initial, size=1, used_bytes=5)
         request(port, "GET", "/get?key=a%20b", 404)
         request(port, "GET", "/get?key=short", 404)
         assert request(port, "GET", "/get?key=long", 200)["value"] == 2
         for index in range(initial["capacity"]):
             request(port, "POST", "/set", 200, {"key": str(index), "value": index})
         stats = request(port, "GET", "/metrics", 200)
-        assert stats == dict(initial, hits=1, misses=2, hit_ratio=1 / 3, size=100, evictions=1)
+        # The hot 'long' key survives and LFU evicts '0'.
+        expected_bytes = 5 + sum(2 * len(str(i)) for i in range(1, 100))
+        assert stats == dict(initial, hits=1, misses=2, hit_ratio=1 / 3, size=100,
+                             evictions=1, used_bytes=expected_bytes)
+
+
+def check_byte_limit(directory, port):
+    invalid = subprocess.run([SERVER], cwd=directory, env=dict(os.environ, MEMKV_MAX_BYTES="-1"),
+                             capture_output=True, timeout=4)
+    assert invalid.returncode == 1 and b"MEMKV_MAX_BYTES" in invalid.stderr
+
+    with running_server(directory, port, signal.SIGTERM, max_bytes=12):
+        for key in "abcd":
+            request(port, "POST", "/set", 200, {"key": key, "value": 11})
+        request(port, "GET", "/get?key=c", 200)
+        # Growing the coldest key must protect it and evict the next two.
+        request(port, "POST", "/set", 200, {"key": "a", "value": "123456"})
+        stats = request(port, "GET", "/metrics", 200)
+        assert stats["used_bytes"] == stats["max_bytes"] == 12
+        assert stats["evictions"] == 2 and stats["size"] == 2
+        request(port, "POST", "/set", 413, {"key": "a", "value": "1234567890"})
+        assert request(port, "GET", "/metrics", 200) == stats
+
+    records = (Path(directory) / "wal.log").read_text().splitlines()
+    assert len(records) == 5 and json.loads(records[-1])["evicted"] == ["b", "d"]
+    with running_server(directory, port, signal.SIGTERM, max_bytes=12):
+        assert request(port, "GET", "/get?key=a", 200)["value"] == "123456"
+        request(port, "GET", "/get?key=c", 200)
+        for key in "bd":
+            request(port, "GET", f"/get?key={key}", 404)
+        assert request(port, "GET", "/metrics", 200)["evictions"] == 0
+        request(port, "POST", "/set", 200, {"key": "a", "value": 1})
+        request(port, "DELETE", "/delete?key=c", 200)
+        request(port, "POST", "/set", 200, {"key": "é", "value": "é"})
+        assert request(port, "GET", "/metrics", 200)["used_bytes"] == 8
 
 
 if __name__ == "__main__":
@@ -116,3 +152,5 @@ if __name__ == "__main__":
         port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory() as directory:
         check_server(directory, port)
+    with tempfile.TemporaryDirectory() as directory:
+        check_byte_limit(directory, port)

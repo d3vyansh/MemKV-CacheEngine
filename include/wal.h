@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <fstream>
 #include <mutex>
-#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -28,7 +27,7 @@ public:
     ~WAL();
 
     void logSet(const std::string& key, const nlohmann::json& value,
-                const std::optional<std::string>& evicted, std::int64_t expiresAtMs);
+                const std::vector<std::string>& evicted, std::int64_t expiresAtMs);
     void logDel(const std::string& key);
     bool needsCompaction();
     void compact(Snapshot snapshot);

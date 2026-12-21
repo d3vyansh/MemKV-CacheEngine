@@ -131,6 +131,7 @@ void checkCorruptRecords() {
              "SET broken [", "DEL", "UNKNOWN key", "{bad json}", R"({"op":"UNKNOWN","key":"first"})",
              R"({"op":"SET","key":"bad","value":1,"expires_at_ms":18446744073709551615})",
              R"({"op":"SET","key":"bad","evicted":"first"})",
+             R"({"op":"SET","key":"bad","value":1,"evicted":["first",2]})",
              R"({"op":"SET","key":"bad","value":1,"evicted":"first","expires_at_ms":"x"})"}) {
         const std::string contents = "SET first 1\n" + invalid + "\nSET later 3\n";
         std::ofstream("wal.log", std::ios::binary) << contents;
@@ -225,13 +226,64 @@ void checkAutomaticCompaction() {
     }
 }
 
+void checkDeadlineHeap() {
+    using namespace std::chrono;
+    std::ofstream("wal.log").close();
+    const auto early = system_clock::now() + seconds(1);
+    const auto earlyMs = duration_cast<milliseconds>(early.time_since_epoch()).count();
+    const auto lateMs = earlyMs + 60000;
+    {
+        Cache cache(96, 384);
+        for (int i = 100; i < 196; ++i) {
+            cache.set(std::to_string(i), 1, 0, i % 4 == 0 ? lateMs : earlyMs);
+        }
+        for (int i = 100; i < 196; ++i) {
+            const auto key = std::to_string(i);
+            if (i % 4 == 2) cache.del(key, 0);
+            cache.set(key, 2, 0, i % 4 == 0 ? earlyMs : lateMs);
+            if (i % 4 == 0) cache.get(key); // Expire hot keys before evicting live ones.
+        }
+        std::this_thread::sleep_until(early + milliseconds(20));
+        cache.set("add", std::string(91, 'x'), 0);
+        cache.ttlExpire();
+        const auto stats = cache.metrics();
+        if (stats.expirations != 24 || stats.evictions != 0 || stats.size != 73 || stats.usedBytes != 384) {
+            throw std::runtime_error("Deadline refresh or expired byte reclamation failed");
+        }
+        cache.compact();
+    }
+    Cache restored(96, 384);
+    Recover(restored);
+    if (restored.metrics().usedBytes != 384) throw std::runtime_error("Incorrect snapshot byte count");
+    for (int i = 100; i < 196; ++i) {
+        const auto value = restored.get(std::to_string(i));
+        if (value.has_value() != (i % 4 != 0)) throw std::runtime_error("Stale deadline after refresh");
+    }
+}
+
+void checkSmallerBudgetOnRestart() {
+    std::ofstream("wal.log").close();
+    {
+        Cache cache;
+        cache.set("a", 1, 0);
+        cache.set("b", 2, 0);
+        cache.set("a", "oversized", 0);
+    }
+    Cache restored(100, 4);
+    Recover(restored);
+    const auto stats = restored.metrics();
+    if (restored.get("a") || restored.get("b") != json(2) || stats.usedBytes != 2 || stats.evictions != 0) {
+        throw std::runtime_error("A smaller byte limit restored an obsolete version of a key");
+    }
+}
+
 void checkConcurrentSnapshots() {
     std::ofstream("wal.log").close();
     constexpr int workers = 8;
     constexpr int capacity = 32;
     std::vector<std::optional<json>> expected;
     {
-        Cache cache(capacity);
+        Cache cache(capacity, 100);
         std::vector<std::thread> writers;
         for (int worker = 0; worker < workers; ++worker) {
             writers.emplace_back([worker, &cache] {
@@ -246,12 +298,13 @@ void checkConcurrentSnapshots() {
         }
         for (auto& writer : writers) writer.join();
         const auto stats = cache.metrics();
-        if (stats.size > capacity || stats.hits + stats.misses != workers * 300 || !stats.evictions) {
+        if (stats.size > capacity || stats.usedBytes > 100 ||
+            stats.hits + stats.misses != workers * 300 || !stats.evictions) {
             throw std::runtime_error("Invalid cross-shard capacity or counters");
         }
         for (int i = 0; i < 64; ++i) expected.push_back(cache.get(std::to_string(i)));
     }
-    Cache restored(capacity);
+    Cache restored(capacity, 100);
     Recover(restored);
     for (int i = 0; i < 64; ++i) {
         if (restored.get(std::to_string(i)) != expected[i]) {
@@ -279,6 +332,8 @@ int main() {
         checkCorruptRecords();
         checkSnapshotRecovery();
         checkAutomaticCompaction();
+        checkDeadlineHeap();
+        checkSmallerBudgetOnRestart();
         checkConcurrentSnapshots();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
