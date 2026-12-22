@@ -31,8 +31,11 @@ def request(port, method, path, expected, body=None):
 
 
 @contextmanager
-def running_server(directory, port, stop_signal, max_bytes=0):
+def running_server(directory, port, stop_signal, max_bytes=0, capacity=None):
     env = dict(os.environ, PORT=str(port), MEMKV_MAX_BYTES=str(max_bytes))
+    env.pop("MEMKV_CAPACITY", None)
+    if capacity is not None:
+        env["MEMKV_CAPACITY"] = str(capacity)
     process = subprocess.Popen([SERVER], cwd=directory, env=env)
     try:
         for _ in range(100):
@@ -115,6 +118,24 @@ def check_server(directory, port):
                              evictions=1, used_bytes=expected_bytes)
 
 
+def check_capacity(directory, port):
+    for value in ["0", "-1", "12x", "", str(2**64)]:
+        result = subprocess.run([SERVER], cwd=directory, env=dict(os.environ, MEMKV_CAPACITY=value),
+                                capture_output=True, timeout=4)
+        assert result.returncode == 1 and b"MEMKV_CAPACITY" in result.stderr
+
+    with running_server(directory, port, signal.SIGTERM, capacity=2):
+        for key in "abc":
+            request(port, "POST", "/set", 200, {"key": key, "value": 1})
+        stats = request(port, "GET", "/metrics", 200)
+        assert stats["capacity"] == stats["size"] == 2 and stats["evictions"] == 1
+        request(port, "GET", "/get?key=a", 404)
+    with running_server(directory, port, signal.SIGTERM, capacity=1):
+        stats = request(port, "GET", "/metrics", 200)
+        assert stats["capacity"] == stats["size"] == 1
+        request(port, "GET", "/get?key=c", 200)
+
+
 def check_byte_limit(directory, port):
     invalid = subprocess.run([SERVER], cwd=directory, env=dict(os.environ, MEMKV_MAX_BYTES="-1"),
                              capture_output=True, timeout=4)
@@ -152,5 +173,7 @@ if __name__ == "__main__":
         port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory() as directory:
         check_server(directory, port)
+    with tempfile.TemporaryDirectory() as directory:
+        check_capacity(directory, port)
     with tempfile.TemporaryDirectory() as directory:
         check_byte_limit(directory, port)

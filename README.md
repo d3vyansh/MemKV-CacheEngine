@@ -11,7 +11,7 @@ A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU evic
 - [API Endpoints](#api-endpoints)
 - [Building the Project](#building-the-project)
 - [Usage](#usage)
-- [HTTP benchmark](#http-benchmark)
+- [Benchmarks](#benchmarks)
 - [Technical Specifications](#technical-specifications)
 
 ## Features
@@ -24,7 +24,7 @@ A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU evic
 - **HTTP REST API**: Easy-to-use REST API for cache operations
 - **JSON Support**: Store and retrieve any JSON-serializable data
 - **Background TTL Cleaner**: Dedicated thread for periodic cleanup of expired entries
-- **Capacity**: 100 entries by default, with an optional global payload budget in bytes
+- **Capacity** defaults to 100 entries. Configure the entry and payload limits independently.
 
 ## Architecture
 
@@ -59,6 +59,7 @@ The MemKV is built on a layered architecture:
 
 #### Synchronization
 - Each shard owns a mutex and counters. A shared atomic sequence number orders accesses across shards.
+- Frequency counters do not decay. A formerly popular key can retain a high rank until it expires or is removed.
 
 ### 3. **Algorithm Implementation**
 
@@ -78,7 +79,7 @@ The MemKV is built on a layered architecture:
 
 ### 4. **Thread Safety Strategy**
 - Reads, deletes and same-size or smaller updates lock the shard selected by the key's hash.
-- New keys and updates that grow under an active byte limit lock all shards in index order. Explicit LFU eviction, metrics and snapshots use the same lock order.
+- New keys and updates that grow under an active byte limit lock all shards in index order. Metrics and snapshots use the same lock order.
 - The TTL cleaner checks one shard at a time. The WAL worker writes queued records in order on a separate thread.
 
 ### 5. **HTTP Server Integration**
@@ -90,19 +91,31 @@ The MemKV is built on a layered architecture:
 
 ```
 MemKV/
+├── benchmarks/
+│   ├── native_benchmark.cpp  # C++ cache and loopback HTTP comparison
+│   └── http_benchmark.py     # Python client for a standalone server
 ├── include/
-│   ├── cache.h          # Cache class declaration
-│   ├── server.h         # HTTP server interface
-│   └── ttl.h            # TTL cleaner thread interface
+│   ├── cache.h
+│   ├── recover.h
+│   ├── server.h
+│   ├── ttl.h
+│   └── wal.h
 ├── src/
-│   ├── cache.cpp        # Cache implementation
-│   ├── server.cpp       # HTTP server implementation
-│   ├── ttl.cpp          # TTL background cleaner
-│   └── main.cpp         # Entry point
+│   ├── cache.cpp             # Shards, LFU, TTL heaps and capacity limits
+│   ├── main.cpp              # Configuration and startup
+│   ├── recover.cpp           # WAL replay and incomplete tail recovery
+│   ├── server.cpp            # HTTP routes and shutdown
+│   ├── ttl.cpp               # Background expiration and compaction checks
+│   └── wal.cpp               # Asynchronous logging and snapshot replacement
+├── tests/
+│   ├── eviction_recovery.cpp
+│   └── http_lifecycle.py
 ├── third-party/
-│   ├── httplib.h        # cpp-httplib (HTTP server)
-│   └── json.hpp         # nlohmann/json (JSON parsing)
-├── cache_server.exe     # Compiled executable
+│   ├── httplib.h
+│   └── json.hpp
+├── CMakeLists.txt
+├── Dockerfile
+├── poll_health.sh
 └── README.md
 ```
 
@@ -258,7 +271,7 @@ CTest runs recovery tests with temporary logs. On Unix systems with Python 3, it
 
 ### Starting the Server
 
-Run the server from the build directory to keep its `wal.log` separate from the repository's sample log.
+MemKV reads and writes `wal.log` in its working directory. Start from the same directory on subsequent runs to recover the same data.
 
 ```bash
 cd build
@@ -271,12 +284,25 @@ The default startup message is `Starting Cache Server on port 8080...`.
 
 Set `PORT` to an integer from 1 through 65535 to use a different port. An invalid or occupied port causes startup to exit with an error. Press Ctrl+C or send SIGTERM on Unix to stop accepting requests, finish active work, stop the cleaner and drain the WAL queue.
 
-### Limiting cached payload bytes
+### Running with Docker
 
-Set `MEMKV_MAX_BYTES` to a nonnegative decimal integer. The example below starts MemKV with a 64 MiB budget from the Linux build directory.
+From the project root, build a Release image and start it with a named volume for the WAL.
 
 ```bash
-MEMKV_MAX_BYTES=67108864 ./cache_server
+docker build -t memkv .
+docker run --rm -p 127.0.0.1:8080:8080 -v memkv-data:/data -e MEMKV_CAPACITY=10000 memkv
+```
+
+The Ubuntu 24.04 runtime uses UID and GID 10001. If you bind-mount a host directory at `/data`, make it writable by that user.
+
+### Limiting entries and payload bytes
+
+`MEMKV_CAPACITY` sets the global entry limit. It defaults to 100 and must be a positive decimal integer. Replay applies the current limits, so restarting with a smaller capacity may evict recovered entries. Check `/metrics` for the active limits and occupancy.
+
+Set `MEMKV_MAX_BYTES` to a nonnegative decimal integer. This example starts MemKV with room for up to 10,000 entries and a 64 MiB payload budget from the Linux build directory.
+
+```bash
+MEMKV_CAPACITY=10000 MEMKV_MAX_BYTES=67108864 ./cache_server
 ```
 
 Leaving the variable unset or setting it to zero disables the byte limit. The entry limit still applies. For example, the key `a` and the JSON string `"abc"` cost six bytes including the two JSON quotes. Process memory also includes JSON objects, indexes, allocator overhead, request buffers and the WAL queue.
@@ -289,7 +315,7 @@ At startup MemKV replays JSON records and older space-delimited records. A write
 
 MemKV removes an incomplete final write that lacks a newline. It preserves a complete final record missing only the newline and adds the separator before the next write. A malformed newline-terminated record stops startup and reports its line number. Keep a copy of the log before repairing that line.
 
-The server acknowledges writes when they enter the WAL queue. A crash can lose recent writes that have yet to reach disk.
+The server acknowledges writes when they enter the WAL queue. A process crash can lose queued writes. The writer flushes its stream without calling `fsync`, including during compaction, so power loss can also affect flushed records. The queue is unbounded and can grow when writes outpace storage.
 
 ### WAL compaction
 
@@ -318,28 +344,86 @@ curl 'http://localhost:8080/get?key=user%3A1'
 curl -X DELETE 'http://localhost:8080/delete?key=user%3A1'
 ```
 
-## HTTP benchmark
+## Benchmarks
 
-Run from the project root after building in Release mode. The Python 3 script launches a fresh server on an available port with a temporary WAL for each row. It checks the responses and verifies GET counts against `/metrics`.
+### Comparing one lock with 16 locks
+
+Build the optional C++ benchmark from the repository root. The arguments select the layer, total operations per trial and repetitions. Each command prints CSV, including throughput and p50, p95 and p99 latency in microseconds.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMEMKV_BUILD_BENCHMARKS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+./build/memkv_benchmark core 60000 3 > build/native-core.csv
+./build/memkv_benchmark http 10000 3 > build/native-http.csv
+```
+
+Both configurations use the same executable, 16 hash partitions, LFU indexes, TTL heaps and global capacity. One uses a shared mutex for all partitions. The other uses one mutex per partition, as in the production server. The benchmark alternates which configuration runs first across repetitions.
+
+- `core` calls the cache directly. Writes use the replay path to skip WAL enqueueing. The TTL cleaner is off.
+- `http` runs the same HTTP routes and cleaner as the server, with a temporary WAL and one C++ keep-alive client per worker on loopback. Timing includes response parsing and validation. Writes are asynchronous and the final log drain is outside the timed interval.
+
+Each trial starts with 1,024 integer keys, no byte limit and 100 warm-up reads of one key. Workers split a fixed-seed trace and start together. Each has one operation outstanding at a time.
+
+| Workload | Operations |
+| --- | --- |
+| `read` | Uniform GET hits |
+| `mixed` | 80% uniform GET hits and 20% overwrites |
+| `overwrite` | SET existing keys to their original values |
+| `insert` | SET unique new keys with enough capacity for all of them |
+| `evict` | SET unique new keys at capacity, evicting one key per write |
+| `hot` | 90% of reads target one key, the rest are uniform |
+
+### Local results
+
+Intel Core Ultra 7 255H, Ubuntu on WSL2 with 16 logical CPUs, GCC 15.2, Release (`-O3`). Each cell below divides median throughput with 16 locks by median throughput with one lock across three trials. Values above 1 favor sharding. Compare within each layer. The HTTP clients and server share the machine, and the server's 15 request threads can queue work at higher concurrency.
+
+| Layer | Workload | 1 worker | 2 | 4 | 8 | 16 | 32 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| core | read | 1.11× | 1.40× | 2.35× | 3.68× | 4.97× | 5.07× |
+| core | mixed | 0.93× | 1.39× | 3.16× | 4.35× | 6.25× | 7.39× |
+| core | overwrite | 0.94× | 1.23× | 2.73× | 4.16× | 6.15× | 6.60× |
+| core | insert | 0.76× | 0.68× | 1.02× | 1.15× | 1.57× | 1.61× |
+| core | evict | 0.67× | 0.79× | 0.81× | 1.08× | 1.47× | 1.44× |
+| core | hot | 0.83× | 1.08× | 0.96× | 1.13× | 1.06× | 1.22× |
+| http | read | 1.08× | 1.07× | 1.11× | 1.01× | 1.11× | 0.94× |
+| http | mixed | 0.89× | 0.87× | 1.14× | 0.97× | 1.78× | 2.31× |
+| http | overwrite | 1.05× | 1.12× | 1.01× | 1.45× | 3.19× | 3.80× |
+| http | insert | 0.95× | 0.91× | 1.04× | 0.88× | 0.85× | 1.04× |
+| http | evict | 0.80× | 0.99× | 1.11× | 0.84× | 1.05× | 0.90× |
+| http | hot | 0.99× | 0.92× | 1.08× | 0.88× | 1.03× | 1.07× |
+
+Median throughput and median per-trial p99 at **eight workers**
+
+| Layer | Workload | 1 lock ops/s | 16 locks ops/s | 1 lock p99 (µs) | 16 locks p99 (µs) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| core | read | 683,699 | 2,519,157 | 118.5 | 46.9 |
+| core | mixed | 482,866 | 2,099,876 | 142.4 | 56.2 |
+| core | overwrite | 529,125 | 2,199,566 | 138 | 46.8 |
+| core | insert | 281,743 | 324,886 | 243.1 | 421 |
+| core | evict | 277,883 | 301,387 | 228.9 | 464.9 |
+| core | hot | 1,407,632 | 1,596,536 | 73.2 | 65.9 |
+| http | read | 61,165 | 61,547 | 293.4 | 277.6 |
+| http | mixed | 50,887 | 49,178 | 400.4 | 417.3 |
+| http | overwrite | 33,921 | 49,286 | 721.4 | 386.1 |
+| http | insert | 33,107 | 29,161 | 776.5 | 773.9 |
+| http | evict | 36,977 | 31,245 | 636.3 | 870.6 |
+| http | hot | 66,309 | 58,619 | 233.3 | 307.2 |
+
+### Reading the results
+
+- Uniform reads at eight workers reached 3.68× the single-lock throughput in the cache and 1.01× over HTTP. The HTTP difference was smaller than the trial-to-trial variation. The tests do not isolate the cost of each HTTP component or establish whether the old Python client was the bottleneck.
+- Overwrites of existing keys can proceed on separate shards. At eight workers, throughput increased 4.16× in the cache and 1.45× over HTTP. Concentrating reads on one key leaves most requests contending on the same shard.
+- Every new key still takes all shard locks to enforce global limits. Even with spare capacity, eight-worker cache insert p99 rose from 243 to 421 µs. At capacity it rose from 229 to 465 µs. Both insert workloads lost throughput over HTTP at eight workers.
+- These ratios compare layouts at equal concurrency. Even the sharded cache handled more uniform reads with one worker than with eight. Each hit updates LFU state and a shared sequence counter. The results measure contention under these workloads and do not establish linear scaling.
+
+### Standalone Python client
+
+The original Python 3 benchmark launches a fresh server with a temporary WAL for each row. It checks HTTP responses and GET counts for reads and 80/20 traffic over 64 existing keys.
 
 ```bash
 python3 benchmarks/http_benchmark.py build/cache_server --requests 40000 --clients 1 4 8
 ```
-
-Each client is a separate Python process with one outstanding request and HTTP connection reuse. Each run preloads 64 keys with integer values and warms up with 100 GETs per client. The timed workload cycles through those keys with either all GET hits or 80% GET hits and 20% SET overwrites. Writes use the default asynchronous WAL. Latencies include the loopback HTTP round trip and client-side JSON decoding.
-
-Sample results on an Intel Core Ultra 7 255H, Ubuntu under WSL2, GCC 15.2 with `-O3` and Python 3.14.4. Each cell gives the median of three runs of 40,000 timed requests per row. The client and server shared the same machine.
-
-The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show the sharded build at `ad7e4fd`. These workloads exercise reads and overwrites of existing keys. The separate log compaction test above used a larger write history.
-
-| Workload | Clients | Baseline req/s | Sharded req/s | p50 (ms) | p95 (ms) | p99 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GET | 1 | 10,219 | 10,789 | 0.076 | 0.160 | 0.234 |
-| GET | 4 | 34,848 | 36,475 | 0.105 | 0.158 | 0.207 |
-| GET | 8 | 60,909 | 60,324 | 0.127 | 0.176 | 0.218 |
-| 80/20 | 1 | 9,593 | 10,253 | 0.089 | 0.157 | 0.236 |
-| 80/20 | 4 | 32,690 | 35,117 | 0.108 | 0.162 | 0.207 |
-| 80/20 | 8 | 57,222 | 58,876 | 0.130 | 0.183 | 0.227 |
 
 ## Technical Specifications
 
@@ -348,7 +432,7 @@ The baseline is the earlier single-lock build at `45c5bb2`. Latency columns show
 - Idle cleanup checks one deadline per shard. Inserting, updating or removing a deadline costs O(log m) for m entries in its shard.
 
 ### Capacity & Limits
-- **Default Max Size**: 100 entries (configurable via constructor)
+- **Entry limit** defaults to 100. Set `MEMKV_CAPACITY` or pass the first `Cache` constructor argument.
 - **Payload budget**: `MEMKV_MAX_BYTES` or the second `Cache` constructor argument, default 0
 - **TTL Duration**: Configurable per write, default 300 seconds
 - **Cleanup Interval**: 1 second
@@ -368,7 +452,7 @@ Potential improvements for the cache engine:
 
 1. **Additional Eviction Policies**: FIFO
 2. **Batch Operations**: Set/get multiple keys in one request
-3. **Read-Write Locks**: Improve concurrent read performance
+3. Reduce contention on new-key inserts while preserving global capacity and LFU ordering.
 4. **Memory Pooling**: Reduce allocation overhead
 5. **Compression**: Compress large values
 6. **Distributed Cache**: Multi-node support with consistent hashing

@@ -1,1 +1,5 @@
 /build/
+/cache_server
+/cache_server.exe
+/wal.log
+/wal.log.tmp

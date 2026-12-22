@@ -34,8 +34,11 @@ struct CacheMetrics {
 
 class Cache {
 public:
-    Cache(std::size_t capacity = 100, std::size_t maxBytes = 0)
-        : capacity(capacity), maxBytes(maxBytes), wal("wal.log") {}
+    static constexpr std::size_t defaultCapacity = 100;
+    enum class Locking { Single, Sharded };
+    Cache(std::size_t capacity = defaultCapacity, std::size_t maxBytes = 0,
+          Locking locking = Locking::Sharded)
+        : locking(locking), capacity(capacity), maxBytes(maxBytes), wal("wal.log") {}
 
     static constexpr std::chrono::seconds defaultTTL{300};
     static constexpr std::chrono::seconds maxTTL{std::numeric_limits<std::int32_t>::max()};
@@ -47,7 +50,6 @@ public:
     bool del(const std::string& key, std::int8_t mode);
     void ttlExpire();
     CacheMetrics metrics();
-    void LFUevict();
     void compact();
 
 private:
@@ -84,16 +86,17 @@ private:
     using AllLocks = std::array<std::unique_lock<std::mutex>, shardCount>;
 
     std::array<Shard, shardCount> shards;
+    const Locking locking;
     std::atomic<std::uint64_t> accessOrder{0};
     const std::size_t capacity;
     const std::size_t maxBytes;
     WAL wal;
 
     Shard& shardFor(const std::string& key);
+    std::mutex& mutexFor(Shard& shard);
     AllLocks lockAll();
     void touch(Shard& shard, Entry& entry);
     std::size_t sizeUnlocked() const;
     std::vector<std::string> selectVictims(const std::string& key, std::size_t bytes,
                                            std::size_t previousBytes) const;
-    Shard* victimShard();
 };

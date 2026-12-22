@@ -60,7 +60,11 @@ std::string requestKey(const Request& req) {
     return bodyKey(json::parse(req.body, nullptr, false));
 }
 
-void registerRoutes(httplib::Server& server, Cache& cache) {
+}
+
+void configure_server(httplib::Server& server, Cache& cache) {
+    // Send small JSON bodies promptly after the headers on keep-alive connections.
+    server.set_tcp_nodelay(true);
     server.Post("/set", [&cache](const Request& req, Response& res) {
         const auto body = json::parse(req.body, nullptr, false);
         if (!body.is_object()) return badRequest(res, "Expected a JSON object");
@@ -139,14 +143,11 @@ void registerRoutes(httplib::Server& server, Cache& cache) {
         respond(res, 500, {{"status", "error"}, {"message", "Internal server error"}});
     });
 }
-}
 
 void start_server(Cache& cache) {
     const int port = serverPort();
     httplib::Server server;
-    // Send small JSON bodies promptly after the headers on keep-alive connections.
-    server.set_tcp_nodelay(true);
-    registerRoutes(server, cache);
+    configure_server(server, cache);
     // The library defaults to SO_REUSEPORT on Linux, which can split traffic
     // between independent caches listening on the same port.
     server.set_socket_options([](socket_t socket) {

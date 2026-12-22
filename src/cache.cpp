@@ -10,9 +10,15 @@ Cache::Shard& Cache::shardFor(const std::string& key) {
     return shards[std::hash<std::string>{}(key) % shardCount];
 }
 
+// Use the same storage and LFU indexes for both lock layouts.
+std::mutex& Cache::mutexFor(Shard& shard) {
+    return locking == Locking::Single ? shards.front().mutex : shard.mutex;
+}
+
 Cache::AllLocks Cache::lockAll() {
     AllLocks locks;
-    for (std::size_t i = 0; i < shards.size(); ++i) {
+    const auto count = locking == Locking::Single ? 1 : shards.size();
+    for (std::size_t i = 0; i < count; ++i) {
         locks[i] = std::unique_lock<std::mutex>(shards[i].mutex);
     }
     return locks;
@@ -22,17 +28,6 @@ std::size_t Cache::sizeUnlocked() const {
     std::size_t total = 0;
     for (const auto& shard : shards) total += shard.entries.size();
     return total;
-}
-
-Cache::Shard* Cache::victimShard() {
-    Shard* victim = nullptr;
-    for (auto& shard : shards) {
-        if (shard.ranking.empty()) continue;
-        if (!victim || shard.ranking.begin()->first < victim->ranking.begin()->first) {
-            victim = &shard;
-        }
-    }
-    return victim;
 }
 
 void Cache::touch(Shard& shard, Entry& entry) {
@@ -138,7 +133,7 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
     }
 
     auto& shard = shardFor(key);
-    std::unique_lock<std::mutex> local(shard.mutex);
+    std::unique_lock<std::mutex> local(mutexFor(shard));
     AllLocks all;
     auto existing = shard.entries.find(key);
     const bool global = existing == shard.entries.end() || (maxBytes && bytes > existing->second.bytes);
@@ -194,7 +189,7 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
 
 std::optional<json> Cache::get(const std::string& key) {
     auto& shard = shardFor(key);
-    std::lock_guard<std::mutex> lock(shard.mutex);
+    std::lock_guard<std::mutex> lock(mutexFor(shard));
     auto it = shard.entries.find(key);
     if (it == shard.entries.end() || it->second.expires <= Clock::now()) {
         if (it != shard.entries.end()) shard.erase(it, Removal::Expiration);
@@ -208,7 +203,7 @@ std::optional<json> Cache::get(const std::string& key) {
 
 bool Cache::del(const std::string& key, std::int8_t mode) {
     auto& shard = shardFor(key);
-    std::lock_guard<std::mutex> lock(shard.mutex);
+    std::lock_guard<std::mutex> lock(mutexFor(shard));
     auto it = shard.entries.find(key);
     if (it == shard.entries.end()) return false;
     const bool live = it->second.expires > Clock::now();
@@ -220,7 +215,7 @@ bool Cache::del(const std::string& key, std::int8_t mode) {
 
 void Cache::ttlExpire() {
     for (auto& shard : shards) {
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        std::lock_guard<std::mutex> lock(mutexFor(shard));
         shard.expire(Clock::now());
     }
     if (wal.needsCompaction()) {
@@ -248,16 +243,6 @@ CacheMetrics Cache::metrics() {
         result.expirations += shard.counters.expirations;
     }
     return result;
-}
-
-void Cache::LFUevict() {
-    auto locks = lockAll();
-    if (auto* victim = victimShard()) {
-        const auto& key = victim->ranking.begin()->second;
-        auto it = victim->entries.find(key);
-        wal.logDel(key);
-        victim->erase(it, it->second.expires <= Clock::now() ? Removal::Expiration : Removal::Eviction);
-    }
 }
 
 void Cache::compact() {
