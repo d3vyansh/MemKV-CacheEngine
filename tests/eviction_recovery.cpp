@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -277,6 +278,83 @@ void checkSmallerBudgetOnRestart() {
     }
 }
 
+void checkReservationRollback() {
+    std::ofstream("wal.log").close();
+    Cache cache(2, 128, Cache::Locking::Sharded, {96, false});
+    cache.set("a", 1, 0);
+    // Both records fit in the cache, but exceed the WAL record limit. Exercise
+    // rollback of a new slot as well as growth of an existing value.
+    for (const auto key : {"b", "a"}) {
+        try {
+            cache.set(key, std::string(92, 'x'), 0);
+            throw std::runtime_error("Oversized WAL record accepted");
+        } catch (const WAL::RecordTooLarge&) {
+        }
+    }
+    if (cache.get("b") || cache.get("a") != json(1)) {
+        throw std::runtime_error("Rejected write changed the cache");
+    }
+    cache.set("b", 2, 0);
+    cache.set("a", std::string(123, 'x'), 1); // Fill all 128 bytes via replay.
+    auto stats = cache.metrics();
+    if (stats.size != 2 || stats.usedBytes != 128 || stats.evictions) {
+        throw std::runtime_error("WAL rejection leaked a capacity reservation");
+    }
+    cache.set("a", 1, 0); // Shrink, delete and then refill to both limits.
+    cache.del("b", 0);
+    cache.set("c", std::string(123, 'x'), 1);
+    stats = cache.metrics();
+    if (stats.size != 2 || stats.usedBytes != 128 || cache.get("a") != json(1)) {
+        throw std::runtime_error("Shrink or delete failed to release capacity");
+    }
+}
+
+void checkConcurrentInserts(bool byteLimited) {
+    std::ofstream("wal.log").close();
+    constexpr int workers = 8;
+    constexpr int batch = workers * 64;
+    constexpr int limit = batch + 1;
+    // Each four-character key and one-digit value costs exactly five bytes.
+    const auto capacity = byteLimited ? 2 * limit : limit;
+    const auto budget = byteLimited ? 5 * limit : 0;
+    {
+        Cache cache(capacity, budget);
+        cache.set("keep", 1, 0);
+        cache.get("keep");
+        for (int round = 0; round < 2; ++round) {
+            std::promise<void> start;
+            auto ready = start.get_future().share();
+            std::vector<std::future<void>> jobs;
+            for (int id = 0; id < workers; ++id) {
+                jobs.push_back(std::async(std::launch::async, [&, ready, id, round] {
+                    ready.get();
+                    for (int i = id; i < batch; i += workers) {
+                        cache.set(std::to_string(1000 + round * batch + i), 1, 0);
+                    }
+                }));
+            }
+            start.set_value();
+            for (auto& job : jobs) job.get();
+            const auto stats = cache.metrics();
+            if (stats.size != limit || stats.usedBytes != 5 * limit ||
+                stats.evictions != static_cast<std::uint64_t>(round * batch)) {
+                throw std::runtime_error("Concurrent inserts violated a global capacity limit");
+            }
+        }
+        if (!cache.get("keep")) throw std::runtime_error("Lost the hot key under pressure");
+    }
+
+    Cache restored(capacity, budget);
+    Recover(restored);
+    if (!restored.get("keep")) throw std::runtime_error("WAL lost the hot key");
+    for (int i = 0; i < 2 * batch; ++i) {
+        // All first-round keys are older than every second-round key at equal frequency.
+        if (restored.get(std::to_string(1000 + i)).has_value() != (i >= batch)) {
+            throw std::runtime_error("Recovered keys violated the global LFU tie-break");
+        }
+    }
+}
+
 void checkConcurrentSnapshots(bool sync) {
     std::ofstream("wal.log").close();
     constexpr int workers = 8;
@@ -339,6 +417,9 @@ int main() {
         checkAutomaticCompaction();
         checkDeadlineHeap();
         checkSmallerBudgetOnRestart();
+        checkReservationRollback();
+        checkConcurrentInserts(false);
+        checkConcurrentInserts(true);
         checkConcurrentSnapshots(false);
         checkConcurrentSnapshots(true);
     } catch (const std::exception& error) {

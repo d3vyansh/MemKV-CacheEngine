@@ -6,6 +6,42 @@
 #include <stdexcept>
 #include <utility>
 
+namespace {
+// Only the quota is shared here. Shard locks protect the entries themselves.
+bool tryTake(std::atomic<std::size_t>& available, std::size_t amount) {
+    auto space = available.load(std::memory_order_relaxed);
+    while (space >= amount) {
+        if (available.compare_exchange_weak(space, space - amount, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+}
+
+bool Cache::Reservation::acquire(std::size_t previousBytes, std::size_t bytes) {
+    if (!previousBytes && !tryTake(cache.freeSlots, 1)) return false;
+    if (cache.maxBytes && bytes > previousBytes) {
+        if (!tryTake(cache.freeBytes, bytes - previousBytes)) {
+            if (!previousBytes) cache.freeSlots.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        growth = bytes - previousBytes;
+    }
+    slot = !previousBytes;
+    return true;
+}
+
+void Cache::Reservation::commit() {
+    slot = false;
+    growth = 0;
+}
+
+Cache::Reservation::~Reservation() {
+    if (slot) cache.freeSlots.fetch_add(1, std::memory_order_relaxed);
+    if (growth) cache.freeBytes.fetch_add(growth, std::memory_order_relaxed);
+}
+
 Cache::Shard& Cache::shardFor(const std::string& key) {
     return shards[std::hash<std::string>{}(key) % shardCount];
 }
@@ -22,12 +58,6 @@ Cache::AllLocks Cache::lockAll() {
         locks[i] = std::unique_lock<std::mutex>(shards[i].mutex);
     }
     return locks;
-}
-
-std::size_t Cache::sizeUnlocked() const {
-    std::size_t total = 0;
-    for (const auto& shard : shards) total += shard.entries.size();
-    return total;
 }
 
 void Cache::touch(Shard& shard, Entry& entry) {
@@ -63,33 +93,36 @@ void Cache::Shard::fixDeadline(std::size_t index) {
     node->second.heapIndex = index;
 }
 
-void Cache::Shard::erase(Iterator it, Removal reason) {
-    if (reason == Removal::Expiration) ++counters.expirations;
-    if (reason == Removal::Eviction) ++counters.evictions;
+void Cache::erase(Shard& shard, Shard::Iterator it, Removal reason) {
+    if (reason == Removal::Expiration) ++shard.counters.expirations;
+    if (reason == Removal::Eviction) ++shard.counters.evictions;
+    auto& deadlines = shard.deadlines;
     const auto index = it->second.heapIndex;
+    const auto bytes = it->second.bytes;
     deadlines[index] = deadlines.back();
     deadlines.pop_back();
-    if (index < deadlines.size()) fixDeadline(index);
-    counters.usedBytes -= it->second.bytes;
-    ranking.erase(it->second.rank);
-    entries.erase(it);
+    if (index < deadlines.size()) shard.fixDeadline(index);
+    shard.counters.usedBytes -= bytes;
+    shard.ranking.erase(it->second.rank);
+    shard.entries.erase(it);
+    freeSlots.fetch_add(1, std::memory_order_relaxed);
+    if (maxBytes) freeBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
-void Cache::Shard::expire(Clock::time_point now, Removal reason) {
-    while (!deadlines.empty() && deadlines.front()->second.expires <= now) {
-        erase(entries.find(deadlines.front()->first), reason);
+void Cache::expire(Shard& shard, Clock::time_point now, Removal reason) {
+    while (!shard.deadlines.empty() && shard.deadlines.front()->second.expires <= now) {
+        erase(shard, shard.entries.find(shard.deadlines.front()->first), reason);
     }
 }
 
 std::vector<std::string> Cache::selectVictims(const std::string& key, std::size_t bytes,
                                                std::size_t previousBytes) const {
-    bool needsSlot = previousBytes == 0 && sizeUnlocked() >= capacity;
+    // With every shard locked, no other writer can hold a reservation.
+    bool needsSlot = previousBytes == 0 && freeSlots.load(std::memory_order_relaxed) == 0;
     std::size_t bytesToFree = 0;
-    if (maxBytes != 0) {
-        std::size_t used = 0;
-        for (const auto& shard : shards) used += shard.counters.usedBytes;
-        const auto otherBytes = used - previousBytes;
-        if (otherBytes > maxBytes - bytes) bytesToFree = otherBytes - (maxBytes - bytes);
+    if (maxBytes && bytes > previousBytes) {
+        const auto available = freeBytes.load(std::memory_order_relaxed);
+        if (bytes - previousBytes > available) bytesToFree = bytes - previousBytes - available;
     }
     if (!needsSlot && bytesToFree == 0) return {};
 
@@ -135,36 +168,40 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
     auto& shard = shardFor(key);
     std::unique_lock<std::mutex> local(mutexFor(shard));
     AllLocks all;
+    Reservation reservation{*this};
+    const auto expiryReason = replay ? Removal::Replay : Removal::Expiration;
+    auto now = Clock::now();
+    expire(shard, now, expiryReason);
     auto existing = shard.entries.find(key);
-    const bool global = existing == shard.entries.end() || (maxBytes && bytes > existing->second.bytes);
+    auto previousBytes = existing == shard.entries.end() ? 0 : existing->second.bytes;
+    const bool global = !reservation.acquire(previousBytes, bytes);
     if (global) {
+        // Never upgrade in place. Another writer may change this key or release
+        // space before lockAll completes, so repeat the lookup and capacity check.
         local.unlock();
         all = lockAll();
+        now = Clock::now();
+        for (auto& part : shards) expire(part, now, expiryReason);
+        existing = shard.entries.find(key);
+        previousBytes = existing == shard.entries.end() ? 0 : existing->second.bytes;
     }
 
-    const auto now = Clock::now();
-    const auto expiryReason = replay ? Removal::Replay : Removal::Expiration;
-    if (global) {
-        // Expired keys must release their space before any live LFU victim is chosen.
-        for (auto& part : shards) part.expire(now, expiryReason);
-    } else {
-        shard.expire(now, expiryReason);
-    }
-    existing = shard.entries.find(key);
     const auto nowMs = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     const auto deadlineMs = expiresAtMs.value_or(nowMs + duration_cast<milliseconds>(ttl).count());
     if (deadlineMs <= nowMs) {
-        if (existing != shard.entries.end()) shard.erase(existing, Removal::Replay);
+        if (existing != shard.entries.end()) erase(shard, existing, Removal::Replay);
         return false;
     }
     const auto remaining = std::min(duration_cast<milliseconds>(maxTTL), milliseconds(deadlineMs - nowMs));
-    const auto previousBytes = existing == shard.entries.end() ? 0 : existing->second.bytes;
     std::vector<std::string> victims;
     if (global) victims = selectVictims(key, bytes, previousBytes);
     if (!replay) wal.logSet(key, value, victims, deadlineMs);
     for (const auto& victim : victims) {
         auto& part = shardFor(victim);
-        part.erase(part.entries.find(victim), replay ? Removal::Replay : Removal::Eviction);
+        erase(part, part.entries.find(victim), replay ? Removal::Replay : Removal::Eviction);
+    }
+    if (global && !reservation.acquire(previousBytes, bytes)) {
+        throw std::logic_error("Insufficient capacity after global eviction");
     }
 
     if (existing != shard.entries.end()) {
@@ -184,6 +221,10 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
         shard.fixDeadline(inserted->second.heapIndex);
     }
     shard.counters.usedBytes = shard.counters.usedBytes - previousBytes + bytes;
+    if (maxBytes && previousBytes > bytes) {
+        freeBytes.fetch_add(previousBytes - bytes, std::memory_order_relaxed);
+    }
+    reservation.commit();
     return true;
 }
 
@@ -192,7 +233,7 @@ std::optional<json> Cache::get(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutexFor(shard));
     auto it = shard.entries.find(key);
     if (it == shard.entries.end() || it->second.expires <= Clock::now()) {
-        if (it != shard.entries.end()) shard.erase(it, Removal::Expiration);
+        if (it != shard.entries.end()) erase(shard, it, Removal::Expiration);
         ++shard.counters.misses;
         return std::nullopt;
     }
@@ -209,14 +250,14 @@ bool Cache::del(const std::string& key, std::int8_t mode) {
     const bool live = it->second.expires > Clock::now();
     if (mode == 0 && live) wal.logDel(key);
     const auto reason = live ? Removal::Delete : Removal::Expiration;
-    shard.erase(it, mode == 0 ? reason : Removal::Replay);
+    erase(shard, it, mode == 0 ? reason : Removal::Replay);
     return live;
 }
 
 void Cache::ttlExpire() {
     for (auto& shard : shards) {
         std::lock_guard<std::mutex> lock(mutexFor(shard));
-        shard.expire(Clock::now());
+        expire(shard, Clock::now());
     }
     if (wal.needsCompaction()) {
         try {
@@ -234,7 +275,7 @@ CacheMetrics Cache::metrics() {
     result.capacity = capacity;
     result.maxBytes = maxBytes;
     for (auto& shard : shards) {
-        shard.expire(now);
+        expire(shard, now);
         result.size += shard.entries.size();
         result.usedBytes += shard.counters.usedBytes;
         result.hits += shard.counters.hits;
@@ -249,9 +290,9 @@ void Cache::compact() {
     auto locks = lockAll();
     const auto now = Clock::now();
     WAL::Snapshot snapshot;
-    snapshot.reserve(sizeUnlocked());
+    snapshot.reserve(capacity - freeSlots.load(std::memory_order_relaxed));
     for (auto& shard : shards) {
-        shard.expire(now);
+        expire(shard, now);
         for (const auto& [key, entry] : shard.entries) {
             snapshot.push_back({key, entry.value, entry.deadlineMs, entry.rank.first, entry.rank.second});
         }

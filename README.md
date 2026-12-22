@@ -79,8 +79,9 @@ The MemKV is built on a layered architecture:
 ```
 
 ### 4. **Thread Safety Strategy**
-- Reads, deletes and same-size or smaller updates lock the shard selected by the key's hash.
-- New keys and updates that grow under an active byte limit lock all shards in index order. Metrics and snapshots use the same lock order.
+- Reads and deletes lock the shard selected by the key's hash. Inserts use that same lock and reserve a slot from a global atomic counter. With a byte budget, writes also reserve any increase in payload size.
+- When a reservation fails, the writer releases its shard lock, locks all shards in index order, removes expired entries and checks the key again. Only then does it select any necessary global LFU victims. Metrics and snapshots use the same lock order.
+- A rejected WAL record releases its reservation. Deletes, expiration, eviction and smaller overwrites return freed capacity. The counters remain shared across all shards, so an uneven key distribution can still use the full cache.
 - The TTL cleaner checks one shard at a time. The WAL worker writes queued records in order on a separate thread.
 
 ### 5. **HTTP Server Integration**
@@ -319,7 +320,7 @@ The queue limit covers serialized SET and DEL records including newlines, deadli
 - **Async** acknowledges a mutation after enqueueing it and applying it to the cache. The worker flushes each batch to the operating system. A process crash can lose queued records and a power failure can also lose flushed data.
 - **Always** waits for the worker to flush and sync the batch using `fsync` on POSIX or `_commit` on Windows before applying the mutation and returning success. Concurrent writes can share one sync. Durability depends on the filesystem and storage device honoring the sync request.
 
-Both waits occur under the relevant cache locks. A slow disk can delay reads of the same shard, and a new key can hold all shards while waiting. A failed writer wakes waiting requests, marks `wal_failed` and rejects subsequent log writes with HTTP 500. Previously acknowledged asynchronous writes may be lost. A failed sync can leave a record on disk even if the request failed.
+Both waits occur under the relevant cache locks. A slow disk can delay reads of the same shard. A write that needs the global capacity check can hold all shards while waiting. A failed writer wakes waiting requests, marks `wal_failed` and rejects subsequent log writes with HTTP 500. Previously acknowledged asynchronous writes may be lost. A failed sync can leave a record on disk even if the request failed.
 
 ### Recovery after a crash
 
@@ -384,7 +385,37 @@ Each trial starts with 1,024 integer keys, no byte limit and 100 warm-up reads o
 | `evict` | SET unique new keys at capacity, evicting one key per write |
 | `hot` | 90% of reads target one key, the rest are uniform |
 
-### Local results
+### Insert concurrency with shared capacity
+
+This comparison holds the lock layout fixed at 16 shards and eight workers. The baseline is `a4dc86d`, which took all shard locks on each new key. The updated build reserves space while holding only the target shard lock when capacity allows. Both builds use the same Release settings and native benchmark on the WSL2 machine described below.
+
+Run each command three times per build, alternating which build goes first. Select the rows with `workers=8` and `locks=16`. The table reports medians of per-trial throughput and p99 latency. The HTTP runs use the default asynchronous WAL.
+
+```bash
+./build/memkv_benchmark core 30000 1
+./build/memkv_benchmark http 4000 1
+```
+
+| Layer | Workload | Before ops/s | After ops/s | Ratio | Before p99 (µs) | After p99 (µs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| core | read | 2,911,463 | 3,219,348 | 1.11× | 38.0 | 34.6 |
+| core | mixed | 2,962,143 | 2,785,100 | 0.94× | 38.0 | 37.9 |
+| core | overwrite | 2,514,237 | 2,826,485 | 1.12× | 45.8 | 38.9 |
+| core | insert | 317,180 | 1,855,206 | 5.85× | 431.7 | 51.0 |
+| core | evict | 406,652 | 409,743 | 1.01× | 361.1 | 404.0 |
+| core | hot | 2,253,335 | 2,018,218 | 0.90× | 51.8 | 51.2 |
+| http | read | 57,392 | 63,568 | 1.11× | 351.5 | 564.1 |
+| http | mixed | 62,711 | 55,018 | 0.88× | 270.4 | 324.5 |
+| http | overwrite | 50,423 | 44,614 | 0.88× | 609.9 | 653.6 |
+| http | insert | 29,997 | 48,681 | 1.62× | 1023.1 | 674.1 |
+| http | evict | 36,227 | 38,124 | 1.05× | 981.8 | 653.4 |
+| http | hot | 68,251 | 66,397 | 0.97× | 403.1 | 322.7 |
+
+With spare capacity, insert throughput increased 5.85× in the cache and 1.62× over HTTP. At capacity, global LFU selection still serializes inserts. Core eviction throughput stayed within 1% of baseline and p99 increased from 361 to 404 µs.
+
+These are short local trials. HTTP insert throughput ranged from 23,489 to 42,949 requests/s before the change and 46,400 to 48,683 after it. Mixed traffic and overwrites had lower HTTP medians, with overlapping trial ranges. Rerun on the target hardware before using the numbers for capacity planning.
+
+### Earlier lock comparison
 
 Measured at `9a06b22` before the WAL queue limit, on an Intel Core Ultra 7 255H, Ubuntu on WSL2 with 16 logical CPUs, GCC 15.2, Release (`-O3`). Each cell below divides median throughput with 16 locks by median throughput with one lock across three trials. Values above 1 favor sharding. Compare within each layer. The HTTP clients and server share the machine, and the server's 15 request threads can queue work at higher concurrency.
 
@@ -424,7 +455,7 @@ Median throughput and median per-trial p99 at **eight workers**
 
 - Uniform reads at eight workers reached 3.68× the single-lock throughput in the cache and 1.01× over HTTP. The HTTP difference was smaller than the trial-to-trial variation. The tests do not isolate the cost of each HTTP component or establish whether the old Python client was the bottleneck.
 - Overwrites of existing keys can proceed on separate shards. At eight workers, throughput increased 4.16× in the cache and 1.45× over HTTP. Concentrating reads on one key leaves most requests contending on the same shard.
-- Every new key still takes all shard locks to enforce global limits. Even with spare capacity, eight-worker cache insert p99 rose from 243 to 421 µs. At capacity it rose from 229 to 465 µs. Both insert workloads lost throughput over HTTP at eight workers.
+- In this earlier build every new key took all shard locks. At eight workers with spare capacity, cache insert p99 rose from 243 to 421 µs when switching from one lock to 16. This motivated the reservation change.
 - These ratios compare layouts at equal concurrency. Even the sharded cache handled more uniform reads with one worker than with eight. Each hit updates LFU state and a shared sequence counter. The results measure contention under these workloads and do not establish linear scaling.
 
 ### Standalone Python client
@@ -462,7 +493,7 @@ Potential improvements for the cache engine:
 
 1. **Additional Eviction Policies**: FIFO
 2. **Batch Operations**: Set/get multiple keys in one request
-3. Reduce contention on new-key inserts while preserving global capacity and LFU ordering.
+3. Reduce lock hold time during eviction while preserving global LFU ordering.
 4. **Memory Pooling**: Reduce allocation overhead
 5. **Compression**: Compress large values
 6. **Distributed Cache**: Multi-node support with consistent hashing

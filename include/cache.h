@@ -38,7 +38,8 @@ public:
     enum class Locking { Single, Sharded };
     Cache(std::size_t capacity = defaultCapacity, std::size_t maxBytes = 0,
           Locking locking = Locking::Sharded, WalOptions options = {})
-        : locking(locking), capacity(capacity), maxBytes(maxBytes), wal("wal.log", options) {}
+        : locking(locking), capacity(capacity), maxBytes(maxBytes),
+          freeSlots(capacity), freeBytes(maxBytes), wal("wal.log", options) {}
 
     static constexpr std::chrono::seconds defaultTTL{300};
     static constexpr std::chrono::seconds maxTTL{std::numeric_limits<std::int32_t>::max()};
@@ -79,8 +80,22 @@ private:
 
         using Iterator = Entries::iterator;
         void fixDeadline(std::size_t index);
-        void erase(Iterator it, Removal reason);
-        void expire(Clock::time_point now, Removal reason = Removal::Expiration);
+    };
+
+    // The owning shard remains locked until the reservation commits or rolls back.
+    struct Reservation {
+        explicit Reservation(Cache& owner) : cache(owner) {}
+        Reservation(const Reservation&) = delete;
+        Reservation& operator=(const Reservation&) = delete;
+
+        bool acquire(std::size_t previousBytes, std::size_t bytes);
+        void commit();
+        ~Reservation();
+
+    private:
+        Cache& cache;
+        bool slot = false;
+        std::size_t growth = 0;
     };
 
     static constexpr std::size_t shardCount = 16;
@@ -91,13 +106,16 @@ private:
     std::atomic<std::uint64_t> accessOrder{0};
     const std::size_t capacity;
     const std::size_t maxBytes;
+    std::atomic<std::size_t> freeSlots;
+    std::atomic<std::size_t> freeBytes;
     WAL wal;
 
     Shard& shardFor(const std::string& key);
     std::mutex& mutexFor(Shard& shard);
     AllLocks lockAll();
     void touch(Shard& shard, Entry& entry);
-    std::size_t sizeUnlocked() const;
+    void erase(Shard& shard, Shard::Iterator it, Removal reason);
+    void expire(Shard& shard, Clock::time_point now, Removal reason = Removal::Expiration);
     std::vector<std::string> selectVictims(const std::string& key, std::size_t bytes,
                                            std::size_t previousBytes) const;
 };
