@@ -28,7 +28,16 @@ std::size_t readLimit(const char* name, std::size_t fallback, bool allowZero) {
 int main() try {
     const auto capacity = readLimit("MEMKV_CAPACITY", Cache::defaultCapacity, false);
     const auto maxBytes = readLimit("MEMKV_MAX_BYTES", 0, true);
-    Cache cache(capacity, maxBytes);
+    WalOptions options;
+    options.queueBytes = readLimit("MEMKV_WAL_QUEUE_BYTES", options.queueBytes, false);
+    if (const char* setting = std::getenv("MEMKV_WAL_SYNC")) {
+        const std::string_view mode(setting);
+        if (mode != "always" && mode != "async") {
+            throw std::invalid_argument("MEMKV_WAL_SYNC must be async or always");
+        }
+        options.sync = mode == "always";
+    }
+    Cache cache(capacity, maxBytes, Cache::Locking::Sharded, options);
     Recover(cache);
     TTLCleaner cleaner(cache);
     start_server(cache);

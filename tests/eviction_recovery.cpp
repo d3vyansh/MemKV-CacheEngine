@@ -277,13 +277,14 @@ void checkSmallerBudgetOnRestart() {
     }
 }
 
-void checkConcurrentSnapshots() {
+void checkConcurrentSnapshots(bool sync) {
     std::ofstream("wal.log").close();
     constexpr int workers = 8;
     constexpr int capacity = 32;
     std::vector<std::optional<json>> expected;
     {
-        Cache cache(capacity, 100);
+        // A tiny byte limit exercises backpressure while snapshots share the queue.
+        Cache cache(capacity, 100, Cache::Locking::Sharded, {128, sync});
         std::vector<std::thread> writers;
         for (int worker = 0; worker < workers; ++worker) {
             writers.emplace_back([worker, &cache] {
@@ -297,6 +298,10 @@ void checkConcurrentSnapshots() {
             });
         }
         for (auto& writer : writers) writer.join();
+        const auto wal = cache.walStats();
+        if (!wal.peakBytes || wal.peakBytes > 128 || wal.failed) {
+            throw std::runtime_error("WAL exceeded its pending byte budget or failed");
+        }
         const auto stats = cache.metrics();
         if (stats.size > capacity || stats.usedBytes > 100 ||
             stats.hits + stats.misses != workers * 300 || !stats.evictions) {
@@ -334,7 +339,8 @@ int main() {
         checkAutomaticCompaction();
         checkDeadlineHeap();
         checkSmallerBudgetOnRestart();
-        checkConcurrentSnapshots();
+        checkConcurrentSnapshots(false);
+        checkConcurrentSnapshots(true);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;

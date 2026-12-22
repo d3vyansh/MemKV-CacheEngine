@@ -37,8 +37,8 @@ public:
     static constexpr std::size_t defaultCapacity = 100;
     enum class Locking { Single, Sharded };
     Cache(std::size_t capacity = defaultCapacity, std::size_t maxBytes = 0,
-          Locking locking = Locking::Sharded)
-        : locking(locking), capacity(capacity), maxBytes(maxBytes), wal("wal.log") {}
+          Locking locking = Locking::Sharded, WalOptions options = {})
+        : locking(locking), capacity(capacity), maxBytes(maxBytes), wal("wal.log", options) {}
 
     static constexpr std::chrono::seconds defaultTTL{300};
     static constexpr std::chrono::seconds maxTTL{std::numeric_limits<std::int32_t>::max()};
@@ -50,6 +50,7 @@ public:
     bool del(const std::string& key, std::int8_t mode);
     void ttlExpire();
     CacheMetrics metrics();
+    WalStats walStats() { return wal.stats(); }
     void compact();
 
 private:

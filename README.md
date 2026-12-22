@@ -18,6 +18,7 @@ A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU evic
 
 - **Sharding**: 16 independently locked shards share a global capacity and LFU policy
 - **WAL compaction**: The background worker periodically replaces the write history with a snapshot of live entries
+- **Write backpressure** bounds queued log records. Optional synchronous writes wait for disk sync before acknowledging the request.
 - **LFU Eviction Policy**: Evicts the least frequently used key, breaking ties by recency
 - **Metrics**: Inspect hits, misses, hit ratio, evictions, expirations and occupancy at `/metrics`
 - **TTL (Time-To-Live)**: Per-key expiration with a five-minute default
@@ -115,7 +116,6 @@ MemKV/
 │   └── json.hpp
 ├── CMakeLists.txt
 ├── Dockerfile
-├── poll_health.sh
 └── README.md
 ```
 
@@ -190,13 +190,19 @@ curl http://localhost:8080/metrics
   "size": 92,
   "capacity": 100,
   "used_bytes": 4812,
-  "max_bytes": 1048576
+  "max_bytes": 1048576,
+  "wal_pending_bytes": 0,
+  "wal_peak_bytes": 4096,
+  "wal_waits": 3,
+  "wal_failed": false
 }
 ```
 
 Counters start at zero on each launch. Recovered keys contribute to `size`. Only valid GET lookups contribute to `hit_ratio`, calculated as hits divided by total lookups, or zero before the first lookup. Reading an expired key counts as a miss. Each expired key counts once, whether discovered by a request or by background cleanup. Explicit deletes leave the eviction counter unchanged.
 
 The endpoint removes due entries before reporting live counts. `used_bytes` includes the UTF-8 bytes of each key and the compact JSON encoding of its value. `max_bytes` is the configured budget, with zero indicating no byte limit.
+
+`wal_pending_bytes` includes records in the worker's current batch. `wal_peak_bytes` records the high-water mark since startup. `wal_waits` counts writes that had to wait for queue space. `wal_failed` signals a failed writer. Cache and WAL counters are sampled separately.
 
 ### POST /set
 Supply a nonempty string `key` and any JSON `value`, including `null`. Optional `ttl_seconds` accepts whole numbers from 1 through 2147483647. Each write resets the TTL to the supplied duration or 300 seconds when omitted.
@@ -242,18 +248,6 @@ Use `DELETE /delete?key=user%3A123` or supply the key in a JSON body. Deleting a
 
 Invalid keys, malformed JSON, missing values and invalid TTLs return HTTP 400 with a JSON error message.
 An individual entry that exceeds the entire byte budget returns HTTP 413. The previous value and all other entries stay intact.
-
-### Continuous Health Polling
-
-To continuously poll the health endpoint, use the provided script `poll_health.sh`:
-
-```bash
-# Poll default port 8080 every 1 second
-./poll_health.sh
-
-# Poll custom port and interval (e.g. port 8081 every 2 seconds)
-./poll_health.sh 8081 2
-```
 
 ## Building the Project
 
@@ -309,19 +303,35 @@ Leaving the variable unset or setting it to zero disables the byte limit. The en
 
 Growing a value protects that key from eviction. MemKV reclaims expired entries first, then records all necessary LFU victims in the same WAL record as the write. Recovery recalculates the byte counts under the current budget. When a smaller budget excludes a previously stored value, replay also removes any earlier version of that key.
 
+### WAL backpressure and durability
+
+| Variable | Default | Accepted values |
+| --- | --- | --- |
+| `MEMKV_WAL_QUEUE_BYTES` | `8388608` (8 MiB) | Positive decimal integer |
+| `MEMKV_WAL_SYNC` | `async` | `async` or `always` |
+
+```bash
+MEMKV_WAL_QUEUE_BYTES=4194304 MEMKV_WAL_SYNC=always ./cache_server
+```
+
+The queue limit covers serialized SET and DEL records including newlines, deadlines and any evicted keys. A record larger than the entire limit returns HTTP 413 before applying the mutation. If there is temporarily too little space, the writer waits until the background worker finishes a batch. Snapshots are limited separately to one queued or in progress. Snapshot copies, request buffers, records awaiting admission and allocation overhead use additional memory.
+
+- **Async** acknowledges a mutation after enqueueing it and applying it to the cache. The worker flushes each batch to the operating system. A process crash can lose queued records and a power failure can also lose flushed data.
+- **Always** waits for the worker to flush and sync the batch using `fsync` on POSIX or `_commit` on Windows before applying the mutation and returning success. Concurrent writes can share one sync. Durability depends on the filesystem and storage device honoring the sync request.
+
+Both waits occur under the relevant cache locks. A slow disk can delay reads of the same shard, and a new key can hold all shards while waiting. A failed writer wakes waiting requests, marks `wal_failed` and rejects subsequent log writes with HTTP 500. Previously acknowledged asynchronous writes may be lost. A failed sync can leave a record on disk even if the request failed.
+
 ### Recovery after a crash
 
 At startup MemKV replays JSON records and older space-delimited records. A write with an expiration timestamp keeps its original deadline. Older records without a timestamp receive a five-minute TTL on replay.
 
 MemKV removes an incomplete final write that lacks a newline. It preserves a complete final record missing only the newline and adds the separator before the next write. A malformed newline-terminated record stops startup and reports its line number. Keep a copy of the log before repairing that line.
 
-The server acknowledges writes when they enter the WAL queue. A process crash can lose queued writes. The writer flushes its stream without calling `fsync`, including during compaction, so power loss can also affect flushed records. The queue is unbounded and can grow when writes outpace storage.
-
 ### WAL compaction
 
 The cleaner checks for at least 1 MiB of log growth once per second. The existing file size counts toward the first check. MemKV briefly locks all shards to copy the live values, absolute deadlines, frequencies and access order into the WAL queue. This temporarily uses memory proportional to the live data.
 
-The writer stages one JSON SET per live key in `wal.log.tmp`, oldest access first. After closing the completed file it atomically replaces `wal.log`, then appends writes queued after the snapshot. Recovery reads only `wal.log`, so a partial staging file is ignored. Compaction preserves LFU order at snapshot time. Later reads affect live frequencies until the next snapshot.
+The writer stages one JSON SET per live key in `wal.log.tmp`, oldest access first. In both modes it syncs and closes the completed file before replacing `wal.log`. POSIX builds sync the parent directory after the rename. Windows builds request a write-through replacement. The worker then appends records queued after the snapshot. Recovery reads only `wal.log`, so a partial staging file is ignored. Compaction preserves LFU order at snapshot time. Later reads affect live frequencies until the next snapshot.
 
 In a local test, 20,000 writes to 64 integer keys compacted from 1,485,760 bytes to 5,366 bytes. A forced process stop after a subsequent write recovered all 64 expected values.
 
@@ -376,7 +386,7 @@ Each trial starts with 1,024 integer keys, no byte limit and 100 warm-up reads o
 
 ### Local results
 
-Intel Core Ultra 7 255H, Ubuntu on WSL2 with 16 logical CPUs, GCC 15.2, Release (`-O3`). Each cell below divides median throughput with 16 locks by median throughput with one lock across three trials. Values above 1 favor sharding. Compare within each layer. The HTTP clients and server share the machine, and the server's 15 request threads can queue work at higher concurrency.
+Measured at `9a06b22` before the WAL queue limit, on an Intel Core Ultra 7 255H, Ubuntu on WSL2 with 16 logical CPUs, GCC 15.2, Release (`-O3`). Each cell below divides median throughput with 16 locks by median throughput with one lock across three trials. Values above 1 favor sharding. Compare within each layer. The HTTP clients and server share the machine, and the server's 15 request threads can queue work at higher concurrency.
 
 | Layer | Workload | 1 worker | 2 | 4 | 8 | 16 | 32 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

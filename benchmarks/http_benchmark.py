@@ -82,7 +82,8 @@ def benchmark(server, clients, requests, mixed):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory() as directory:
-        env = dict(os.environ, PORT=str(port), MEMKV_CAPACITY="100", MEMKV_MAX_BYTES="0")
+        env = dict(os.environ, PORT=str(port), MEMKV_CAPACITY="100", MEMKV_MAX_BYTES="0",
+                   MEMKV_WAL_SYNC="async", MEMKV_WAL_QUEUE_BYTES="8388608")
         process = subprocess.Popen([server], cwd=directory, env=env,
                                    stdout=subprocess.DEVNULL)
         try:

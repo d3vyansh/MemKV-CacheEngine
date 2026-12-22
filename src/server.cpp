@@ -125,11 +125,14 @@ void configure_server(httplib::Server& server, Cache& cache) {
 
     server.Get("/metrics", [&cache](const Request&, Response& res) {
         const auto stats = cache.metrics();
+        const auto wal = cache.walStats();
         respond(res, 200, {{"hits", stats.hits}, {"misses", stats.misses},
                            {"hit_ratio", stats.hitRatio()}, {"evictions", stats.evictions},
                            {"expirations", stats.expirations}, {"size", stats.size},
                            {"capacity", stats.capacity}, {"used_bytes", stats.usedBytes},
-                           {"max_bytes", stats.maxBytes}});
+                           {"max_bytes", stats.maxBytes}, {"wal_pending_bytes", wal.pendingBytes},
+                           {"wal_peak_bytes", wal.peakBytes}, {"wal_waits", wal.waits},
+                           {"wal_failed", wal.failed}});
     });
 
     const auto start = std::chrono::steady_clock::now();
@@ -139,8 +142,14 @@ void configure_server(httplib::Server& server, Cache& cache) {
         respond(res, 200, {{"status", "ok"}, {"uptime_seconds", uptime.count()}});
     });
 
-    server.set_exception_handler([](const Request&, Response& res, std::exception_ptr) {
-        respond(res, 500, {{"status", "error"}, {"message", "Internal server error"}});
+    server.set_exception_handler([](const Request&, Response& res, std::exception_ptr error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const WAL::RecordTooLarge& e) {
+            respond(res, 413, {{"status", "error"}, {"message", e.what()}});
+        } catch (...) {
+            respond(res, 500, {{"status", "error"}, {"message", "Internal server error"}});
+        }
     });
 }
 
