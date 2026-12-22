@@ -52,13 +52,22 @@ void replay(Cache& cache, const json& record) {
         }
         expiresAtMs = expiry.get<std::int64_t>();
     }
-    std::uint64_t frequency = 1;
+    std::optional<std::uint64_t> frequency;
     if (record.contains("frequency")) {
         const auto& saved = record.at("frequency");
         if (!saved.is_number_unsigned() || saved == 0) {
             throw std::invalid_argument("invalid snapshot frequency");
         }
         frequency = saved.get<std::uint64_t>();
+    }
+    std::int64_t frequencyAtMs = 0;
+    if (record.contains("lfu_at_ms")) {
+        const auto& timestamp = record.at("lfu_at_ms");
+        if (!frequency || !timestamp.is_number_unsigned() ||
+            timestamp.get<std::uint64_t>() > std::numeric_limits<std::int64_t>::max()) {
+            throw std::invalid_argument("invalid LFU timestamp");
+        }
+        frequencyAtMs = timestamp.get<std::int64_t>();
     }
     if (record.contains("evicted")) {
         const auto& evicted = record.at("evicted");
@@ -70,7 +79,7 @@ void replay(Cache& cache, const json& record) {
             cache.del(evicted.get<std::string>(), 1);
         }
     }
-    cache.set(key, value, 1, expiresAtMs, Cache::defaultTTL, frequency);
+    cache.set(key, value, 1, expiresAtMs, Cache::defaultTTL, frequency, frequencyAtMs);
 }
 }
 

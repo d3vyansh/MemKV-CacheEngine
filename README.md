@@ -19,7 +19,7 @@ A thread-safe in-memory cache server written in C++17 with an HTTP API, LFU evic
 - **Sharding**: 16 independently locked shards share a global capacity and LFU policy
 - **WAL compaction**: The background worker periodically replaces the write history with a snapshot of live entries
 - **Write backpressure** bounds queued log records. Optional synchronous writes wait for disk sync before acknowledging the request.
-- **LFU Eviction Policy**: Evicts the least frequently used key, breaking ties by recency
+- **LFU eviction** favors recent activity by halving access counts at configurable intervals. The oldest access breaks ties.
 - **Metrics**: Inspect hits, misses, hit ratio, evictions, expirations and occupancy at `/metrics`
 - **TTL (Time-To-Live)**: Per-key expiration with a five-minute default
 - **HTTP REST API**: Easy-to-use REST API for cache operations
@@ -60,15 +60,15 @@ The MemKV is built on a layered architecture:
 
 #### Synchronization
 - Each shard owns a mutex and counters. A shared atomic sequence number orders accesses across shards.
-- Frequency counters do not decay. A formerly popular key can retain a high rank until it expires or is removed.
+- Shards share the same aging schedule. Before selecting global victims, the cache brings every shard up to the same interval.
 
 ### 3. **Algorithm Implementation**
 
 #### LFU Cache Algorithm
 ```
-1. On each successful GET or SET, increment the key's frequency.
-2. Update its position in the shard's ordered map.
-3. Reclaim expired entries and evict the lowest-ranked live keys until both capacity limits are satisfied.
+1. Start new keys at frequency one. On a hit or overwrite, apply any missed aging intervals before incrementing the count.
+2. Update the key's frequency and recency in its shard's ordered map.
+3. When space runs short, reclaim expired entries and evict the lowest-ranked live keys until both capacity limits are satisfied.
 ```
 
 #### TTL Management
@@ -188,6 +188,8 @@ curl http://localhost:8080/metrics
   "hit_ratio": 0.8,
   "evictions": 4,
   "expirations": 3,
+  "lfu_decay_seconds": 60,
+  "lfu_decays": 12,
   "size": 92,
   "capacity": 100,
   "used_bytes": 4812,
@@ -202,6 +204,8 @@ curl http://localhost:8080/metrics
 Counters start at zero on each launch. Recovered keys contribute to `size`. Only valid GET lookups contribute to `hit_ratio`, calculated as hits divided by total lookups, or zero before the first lookup. Reading an expired key counts as a miss. Each expired key counts once, whether discovered by a request or by background cleanup. Explicit deletes leave the eviction counter unchanged.
 
 The endpoint removes due entries before reporting live counts. `used_bytes` includes the UTF-8 bytes of each key and the compact JSON encoding of its value. `max_bytes` is the configured budget, with zero indicating no byte limit.
+
+`lfu_decay_seconds` reports the configured interval. `lfu_decays` counts live frequency counters reduced since startup. A single catch-up pass counts each affected key once, even after several missed intervals. Restoring a saved frequency during recovery does not increment this counter.
 
 `wal_pending_bytes` includes records in the worker's current batch. `wal_peak_bytes` records the high-water mark since startup. `wal_waits` counts writes that had to wait for queue space. `wal_failed` signals a failed writer. Cache and WAL counters are sampled separately.
 
@@ -304,6 +308,20 @@ Leaving the variable unset or setting it to zero disables the byte limit. The en
 
 Growing a value protects that key from eviction. MemKV reclaims expired entries first, then records all necessary LFU victims in the same WAL record as the write. Recovery recalculates the byte counts under the current budget. When a smaller budget excludes a previously stored value, replay also removes any earlier version of that key.
 
+### LFU aging
+
+By default, MemKV halves access counts every 60 seconds, rounding down with a minimum of one. For example, a key at eight drops to four after one interval without access. A key at one that gets four new hits then reaches five and survives eviction ahead of the older key. Aging preserves the original access order for ties and leaves TTL deadlines unchanged.
+
+Set `MEMKV_LFU_DECAY_SECONDS` to a whole number from 0 through 2147483647. Zero disables aging. To halve counts every five minutes, start the server from the Linux build directory with the following command.
+
+```bash
+MEMKV_LFU_DECAY_SECONDS=300 ./cache_server
+```
+
+The cleaner checks one shard at a time. A hit or write can also perform overdue work under its shard lock. Global eviction and compaction catch up all shards before comparing or saving ranks. The ordered index lets MemKV skip keys at frequency one. Each higher count requires a rank update, which can delay requests at an interval boundary.
+
+In three local Release trials on WSL2 with 100,000 live keys, one due cleaner pass took a median **0.21 ms** when all counts were one, **1.00 ms** with 1,000 counts at two and **45.66 ms** with all counts at two. Each trial used a fresh cache, a one-second interval, no expired entries and no concurrent requests. These timings cover the whole pass across 16 shards.
+
 ### WAL backpressure and durability
 
 | Variable | Default | Accepted values |
@@ -324,7 +342,9 @@ Both waits occur under the relevant cache locks. A slow disk can delay reads of 
 
 ### Recovery after a crash
 
-At startup MemKV replays JSON records and older space-delimited records. A write with an expiration timestamp keeps its original deadline. Older records without a timestamp receive a five-minute TTL on replay.
+At startup MemKV replays JSON records and older space-delimited records. A write with an expiration timestamp keeps its original deadline. Older records without an expiration timestamp receive a five-minute TTL on replay.
+
+With aging enabled, overwrites and snapshots save counts above one with the wall-clock time of the last aging boundary (`lfu_at_ms`). Recovery applies whole elapsed intervals using the current setting, including time offline. Older records without aging timestamps remain readable. The running cache uses a monotonic clock and starts a new interval schedule on launch. The extra metadata costs roughly 40 bytes per overwrite for small counts and counts toward the WAL record limit.
 
 MemKV removes an incomplete final write that lacks a newline. It preserves a complete final record missing only the newline and adds the separator before the next write. A malformed newline-terminated record stops startup and reports its line number. Keep a copy of the log before repairing that line.
 
@@ -332,7 +352,7 @@ MemKV removes an incomplete final write that lacks a newline. It preserves a com
 
 The cleaner checks for at least 1 MiB of log growth once per second. The existing file size counts toward the first check. MemKV briefly locks all shards to copy the live values, absolute deadlines, frequencies and access order into the WAL queue. This temporarily uses memory proportional to the live data.
 
-The writer stages one JSON SET per live key in `wal.log.tmp`, oldest access first. In both modes it syncs and closes the completed file before replacing `wal.log`. POSIX builds sync the parent directory after the rename. Windows builds request a write-through replacement. The worker then appends records queued after the snapshot. Recovery reads only `wal.log`, so a partial staging file is ignored. Compaction preserves LFU order at snapshot time. Later reads affect live frequencies until the next snapshot.
+The writer stages one JSON SET per live key in `wal.log.tmp`, oldest access first. In both modes it syncs and closes the completed file before replacing `wal.log`. POSIX builds sync the parent directory after the rename. Windows builds request a write-through replacement. The worker then appends records queued after the snapshot. Recovery reads only `wal.log`, so a partial staging file is ignored. Compaction preserves LFU order at snapshot time. Reads do not generate log records, so their effects can be lost on restart until an overwrite with aging enabled or a snapshot saves the count.
 
 In a local test, 20,000 writes to 64 integer keys compacted from 1,485,760 bytes to 5,366 bytes. A forced process stop after a subsequent write recovered all 64 expected values.
 
@@ -471,6 +491,7 @@ python3 benchmarks/http_benchmark.py build/cache_server --requests 40000 --clien
 ### Performance Characteristics
 - Hash lookups average O(1). LFU bookkeeping takes O(log m) for m entries in the selected shard. JSON copying and serialization also depend on payload size.
 - Idle cleanup checks one deadline per shard. Inserting, updating or removing a deadline costs O(log m) for m entries in its shard.
+- A due LFU aging pass takes O((h + 1) log(m + 1)) per nonempty shard, where h counts entries with frequency above one. Missed intervals are applied in one pass.
 
 ### Capacity & Limits
 - **Entry limit** defaults to 100. Set `MEMKV_CAPACITY` or pass the first `Cache` constructor argument.

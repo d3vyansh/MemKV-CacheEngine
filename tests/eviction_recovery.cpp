@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <iterator>
@@ -131,6 +132,9 @@ void checkCorruptRecords() {
     for (const std::string invalid : {
              "SET broken [", "DEL", "UNKNOWN key", "{bad json}", R"({"op":"UNKNOWN","key":"first"})",
              R"({"op":"SET","key":"bad","value":1,"expires_at_ms":18446744073709551615})",
+             R"({"op":"SET","key":"bad","value":1,"lfu_at_ms":123})",
+             R"({"op":"SET","key":"bad","value":1,"frequency":5,"lfu_at_ms":-1})",
+             R"({"op":"SET","key":"bad","value":1,"frequency":5,"lfu_at_ms":18446744073709551615})",
              R"({"op":"SET","key":"bad","evicted":"first"})",
              R"({"op":"SET","key":"bad","value":1,"evicted":["first",2]})",
              R"({"op":"SET","key":"bad","value":1,"evicted":"first","expires_at_ms":"x"})"}) {
@@ -198,6 +202,67 @@ void checkSnapshotRecovery() {
     Recover(again);
     if (again.get("hot") || again.get("next") != json(5) || again.metrics().size != 2) {
         throw std::runtime_error("Lost writes queued after a snapshot");
+    }
+}
+
+void checkAgingWithoutCleaner() {
+    using namespace std::chrono;
+    std::ofstream("wal.log").close();
+    // Keep the keys on different shards so the cold shard only ages at eviction.
+    const std::string old = "old";
+    std::string active = "new";
+    while (std::hash<std::string>{}(old) % 16 == std::hash<std::string>{}(active) % 16) {
+        active += "x";
+    }
+    Cache cache(2, 0, Cache::Locking::Sharded, {}, seconds(1));
+    cache.set(old, 1, 1);
+    for (int i = 0; i < 7; ++i) cache.get(old);
+    cache.set(active, 2, 1);
+    std::this_thread::sleep_for(milliseconds(1100));
+    for (int i = 0; i < 4; ++i) cache.get(active);
+    cache.set("incoming", 3, 0);
+    const auto stats = cache.metrics();
+    if (stats.lfuDecays != 1 || stats.evictions != 1 || stats.expirations != 0 ||
+        cache.get(old) || cache.get(active) != json(2)) {
+        throw std::runtime_error("Eviction used stale LFU counts across shards");
+    }
+}
+
+void checkAgingRecovery() {
+    using namespace std::chrono;
+    const auto nowMs = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    const auto deadline = nowMs + 600000;
+    // Exercise a missed interval, a very long gap, an overwrite and a legacy snapshot.
+    {
+        std::ofstream log("wal.log");
+        log << json{{"op", "SET"}, {"key", "a"}, {"value", 0}} << '\n';
+        log << json{{"op", "SET"}, {"key", "a"}, {"value", 1}, {"expires_at_ms", deadline},
+                    {"frequency", 19}, {"lfu_at_ms", nowMs - 125000}} << '\n';
+        log << json{{"op", "SET"}, {"key", "b"}, {"value", 2},
+                    {"frequency", std::numeric_limits<std::uint64_t>::max()}, {"lfu_at_ms", 1}} << '\n';
+        log << json{{"op", "SET"}, {"key", "c"}, {"value", 3}, {"frequency", 5}} << '\n';
+    }
+    {
+        Cache cache(3);
+        Recover(cache);
+        cache.compact();
+        cache.set("a", 4, 0, deadline);
+    }
+    {
+        std::ifstream log("wal.log");
+        json a, b, c, update;
+        if (!(log >> a >> b >> c >> update) || a.at("frequency") != 4 ||
+            a.at("expires_at_ms") != deadline || a.at("lfu_at_ms") <= 0 ||
+            b.at("frequency") != 1 || c.at("frequency") != 5 ||
+            update.at("frequency") != 5 || update.at("lfu_at_ms") <= 0) {
+            throw std::runtime_error("Unexpected aged frequency or changed TTL in the WAL");
+        }
+    }
+    Cache restored(3);
+    Recover(restored);
+    restored.set("next", 5, 0);
+    if (restored.get("b") || restored.get("a") != json(4) || restored.get("c") != json(3)) {
+        throw std::runtime_error("Recovered LFU order did not reflect elapsed time");
     }
 }
 
@@ -280,7 +345,8 @@ void checkSmallerBudgetOnRestart() {
 
 void checkReservationRollback() {
     std::ofstream("wal.log").close();
-    Cache cache(2, 128, Cache::Locking::Sharded, {96, false});
+    // A small overwrite with frequency and timestamp needs just over 100 bytes.
+    Cache cache(2, 128, Cache::Locking::Sharded, {112, false});
     cache.set("a", 1, 0);
     // Both records fit in the cache, but exceed the WAL record limit. Exercise
     // rollback of a new slot as well as growth of an existing value.
@@ -414,6 +480,8 @@ int main() {
         checkTailRecovery();
         checkCorruptRecords();
         checkSnapshotRecovery();
+        checkAgingWithoutCleaner();
+        checkAgingRecovery();
         checkAutomaticCompaction();
         checkDeadlineHeap();
         checkSmallerBudgetOnRestart();

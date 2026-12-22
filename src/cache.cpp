@@ -7,6 +7,27 @@
 #include <utility>
 
 namespace {
+using namespace std::chrono;
+
+std::uint64_t increment(std::uint64_t count) {
+    return count == std::numeric_limits<std::uint64_t>::max() ? count : count + 1;
+}
+
+std::uint64_t decayed(std::uint64_t count, std::int64_t periods) {
+    if (periods >= 64) return 1;
+    return std::max<std::uint64_t>(1, count >> periods);
+}
+
+std::int64_t unixMillis() {
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+// Keep steady-clock intervals in memory and store the equivalent wall-clock
+// boundary in the log so recovery can account for time spent offline.
+std::int64_t boundaryMillis(std::int64_t nowMs, steady_clock::duration sinceDecay) {
+    return nowMs - duration_cast<milliseconds>(sinceDecay).count();
+}
+
 // Only the quota is shared here. Shard locks protect the entries themselves.
 bool tryTake(std::atomic<std::size_t>& available, std::size_t amount) {
     auto space = available.load(std::memory_order_relaxed);
@@ -17,6 +38,17 @@ bool tryTake(std::atomic<std::size_t>& available, std::size_t amount) {
     }
     return false;
 }
+}
+
+Cache::Cache(std::size_t capacity, std::size_t maxBytes, Locking locking, WalOptions options,
+             std::chrono::seconds lfuDecay)
+    : locking(locking), decayInterval(lfuDecay), capacity(capacity), maxBytes(maxBytes),
+      freeSlots(capacity), freeBytes(maxBytes), wal("wal.log", options) {
+    if (lfuDecay.count() < 0 || lfuDecay.count() > std::numeric_limits<std::int32_t>::max()) {
+        throw std::invalid_argument("LFU decay interval is out of range");
+    }
+    const auto start = Clock::now();
+    for (auto& shard : shards) shard.lastDecay = start;
 }
 
 bool Cache::Reservation::acquire(std::size_t previousBytes, std::size_t bytes) {
@@ -60,9 +92,27 @@ Cache::AllLocks Cache::lockAll() {
     return locks;
 }
 
-void Cache::touch(Shard& shard, Entry& entry) {
+void Cache::age(Shard& shard, Clock::time_point now) {
+    if (!decayInterval.count() || now - shard.lastDecay < decayInterval) return;
+    const auto periods = (now - shard.lastDecay) / decayInterval;
+    shard.lastDecay += periods * decayInterval;
+
+    // Frequencies only decrease, so each reinserted node sorts before the
+    // traversal cursor. Skip the entire frequency-one range.
+    auto it = shard.ranking.lower_bound({2, 0});
+    while (it != shard.ranking.end()) {
+        auto node = shard.ranking.extract(it++);
+        auto& entry = shard.entries.at(node.mapped());
+        entry.rank.first = decayed(entry.rank.first, periods);
+        node.key() = entry.rank;
+        shard.ranking.insert(std::move(node));
+        ++shard.counters.lfuDecays;
+    }
+}
+
+void Cache::touch(Shard& shard, Entry& entry, std::uint64_t frequency) {
     auto node = shard.ranking.extract(entry.rank);
-    if (entry.rank.first < std::numeric_limits<std::uint64_t>::max()) ++entry.rank.first;
+    entry.rank.first = frequency;
     entry.rank.second = accessOrder.fetch_add(1, std::memory_order_relaxed);
     node.key() = entry.rank;
     shard.ranking.insert(std::move(node));
@@ -150,7 +200,7 @@ std::vector<std::string> Cache::selectVictims(const std::string& key, std::size_
 
 bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
                 std::optional<std::int64_t> expiresAtMs, std::chrono::seconds ttl,
-                std::uint64_t initialFrequency) {
+                std::optional<std::uint64_t> savedFrequency, std::int64_t frequencyAtMs) {
     using namespace std::chrono;
     if (ttl <= seconds::zero() || ttl > maxTTL) {
         throw std::invalid_argument("TTL is out of range");
@@ -181,12 +231,18 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
         local.unlock();
         all = lockAll();
         now = Clock::now();
-        for (auto& part : shards) expire(part, now, expiryReason);
+        // Compare all LFU ranks at the same instant, even if the cleaner is late.
+        for (auto& part : shards) {
+            expire(part, now, expiryReason);
+            age(part, now);
+        }
         existing = shard.entries.find(key);
         previousBytes = existing == shard.entries.end() ? 0 : existing->second.bytes;
+    } else {
+        age(shard, now);
     }
 
-    const auto nowMs = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    const auto nowMs = unixMillis();
     const auto deadlineMs = expiresAtMs.value_or(nowMs + duration_cast<milliseconds>(ttl).count());
     if (deadlineMs <= nowMs) {
         if (existing != shard.entries.end()) erase(shard, existing, Removal::Replay);
@@ -195,7 +251,17 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
     const auto remaining = std::min(duration_cast<milliseconds>(maxTTL), milliseconds(deadlineMs - nowMs));
     std::vector<std::string> victims;
     if (global) victims = selectVictims(key, bytes, previousBytes);
-    if (!replay) wal.logSet(key, value, victims, deadlineMs);
+    auto frequency = existing == shard.entries.end() ? 1 : increment(existing->second.rank.first);
+    if (replay && savedFrequency) {
+        frequency = *savedFrequency;
+        if (decayInterval.count() && frequencyAtMs > 0 && nowMs > frequencyAtMs) {
+            frequency = decayed(frequency, milliseconds(nowMs - frequencyAtMs) / decayInterval);
+        }
+    }
+    if (!replay) {
+        const auto boundaryMs = decayInterval.count() ? boundaryMillis(nowMs, now - shard.lastDecay) : 0;
+        wal.logSet(key, value, victims, deadlineMs, frequency, boundaryMs);
+    }
     for (const auto& victim : victims) {
         auto& part = shardFor(victim);
         erase(part, part.entries.find(victim), replay ? Removal::Replay : Removal::Eviction);
@@ -211,9 +277,9 @@ bool Cache::set(const std::string& key, const json& value, std::int8_t mode,
         entry.deadlineMs = deadlineMs;
         entry.bytes = bytes;
         shard.fixDeadline(entry.heapIndex);
-        touch(shard, entry);
+        touch(shard, entry, frequency);
     } else {
-        Rank rank{initialFrequency, accessOrder.fetch_add(1, std::memory_order_relaxed)};
+        Rank rank{frequency, accessOrder.fetch_add(1, std::memory_order_relaxed)};
         Entry entry{value, now + remaining, deadlineMs, rank, bytes, shard.deadlines.size()};
         auto inserted = shard.entries.emplace(key, std::move(entry)).first;
         shard.ranking.emplace(rank, key);
@@ -232,12 +298,14 @@ std::optional<json> Cache::get(const std::string& key) {
     auto& shard = shardFor(key);
     std::lock_guard<std::mutex> lock(mutexFor(shard));
     auto it = shard.entries.find(key);
-    if (it == shard.entries.end() || it->second.expires <= Clock::now()) {
+    const auto now = Clock::now();
+    if (it == shard.entries.end() || it->second.expires <= now) {
         if (it != shard.entries.end()) erase(shard, it, Removal::Expiration);
         ++shard.counters.misses;
         return std::nullopt;
     }
-    touch(shard, it->second);
+    age(shard, now);
+    touch(shard, it->second, increment(it->second.rank.first));
     ++shard.counters.hits;
     return it->second.value;
 }
@@ -257,7 +325,9 @@ bool Cache::del(const std::string& key, std::int8_t mode) {
 void Cache::ttlExpire() {
     for (auto& shard : shards) {
         std::lock_guard<std::mutex> lock(mutexFor(shard));
-        expire(shard, Clock::now());
+        const auto now = Clock::now();
+        expire(shard, now);
+        age(shard, now);
     }
     if (wal.needsCompaction()) {
         try {
@@ -274,6 +344,7 @@ CacheMetrics Cache::metrics() {
     CacheMetrics result;
     result.capacity = capacity;
     result.maxBytes = maxBytes;
+    result.lfuDecaySeconds = decayInterval.count();
     for (auto& shard : shards) {
         expire(shard, now);
         result.size += shard.entries.size();
@@ -282,6 +353,7 @@ CacheMetrics Cache::metrics() {
         result.misses += shard.counters.misses;
         result.evictions += shard.counters.evictions;
         result.expirations += shard.counters.expirations;
+        result.lfuDecays += shard.counters.lfuDecays;
     }
     return result;
 }
@@ -289,12 +361,16 @@ CacheMetrics Cache::metrics() {
 void Cache::compact() {
     auto locks = lockAll();
     const auto now = Clock::now();
+    const auto nowMs = unixMillis();
     WAL::Snapshot snapshot;
     snapshot.reserve(capacity - freeSlots.load(std::memory_order_relaxed));
     for (auto& shard : shards) {
         expire(shard, now);
+        age(shard, now);
+        const auto boundaryMs = decayInterval.count() ? boundaryMillis(nowMs, now - shard.lastDecay) : 0;
         for (const auto& [key, entry] : shard.entries) {
-            snapshot.push_back({key, entry.value, entry.deadlineMs, entry.rank.first, entry.rank.second});
+            snapshot.push_back({key, entry.value, entry.deadlineMs, entry.rank.first,
+                                entry.rank.second, boundaryMs});
         }
     }
     // Queue the cut while all mutations are excluded. The WAL thread performs

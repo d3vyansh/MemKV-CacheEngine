@@ -74,8 +74,13 @@ WAL::~WAL() {
 }
 
 void WAL::logSet(const std::string& key, const json& value,
-                 const std::vector<std::string>& evicted, std::int64_t expiresAtMs) {
+                 const std::vector<std::string>& evicted, std::int64_t expiresAtMs,
+                 std::uint64_t frequency, std::int64_t frequencyAtMs) {
     json record = {{"op", "SET"}, {"key", key}, {"value", value}, {"expires_at_ms", expiresAtMs}};
+    if (frequencyAtMs && frequency > 1) {
+        record["frequency"] = frequency;
+        record["lfu_at_ms"] = frequencyAtMs;
+    }
     if (evicted.size() == 1) record["evicted"] = evicted.front();
     if (evicted.size() > 1) record["evicted"] = evicted;
     enqueue(record.dump());
@@ -139,6 +144,7 @@ void WAL::replaceLog(Snapshot& snapshot) {
     for (const auto& entry : snapshot) {
         json record = {{"op", "SET"}, {"key", entry.key}, {"value", entry.value},
                        {"expires_at_ms", entry.deadlineMs}, {"frequency", entry.frequency}};
+        if (entry.frequencyAtMs && entry.frequency > 1) record["lfu_at_ms"] = entry.frequencyAtMs;
         writeRecord(next.get(), record.dump());
     }
     flush(next.get(), true);

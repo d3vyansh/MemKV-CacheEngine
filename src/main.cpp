@@ -1,6 +1,9 @@
 #include <iostream>
 #include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,7 +40,11 @@ int main() try {
         }
         options.sync = mode == "always";
     }
-    Cache cache(capacity, maxBytes, Cache::Locking::Sharded, options);
+    const auto decay = readLimit("MEMKV_LFU_DECAY_SECONDS", Cache::defaultLFUDecay.count(), true);
+    if (decay > std::numeric_limits<std::int32_t>::max()) {
+        throw std::invalid_argument("MEMKV_LFU_DECAY_SECONDS must be at most 2147483647");
+    }
+    Cache cache(capacity, maxBytes, Cache::Locking::Sharded, options, std::chrono::seconds(decay));
     Recover(cache);
     TTLCleaner cleaner(cache);
     start_server(cache);

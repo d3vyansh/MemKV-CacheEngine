@@ -129,6 +129,7 @@ void configure_server(httplib::Server& server, Cache& cache) {
         respond(res, 200, {{"hits", stats.hits}, {"misses", stats.misses},
                            {"hit_ratio", stats.hitRatio()}, {"evictions", stats.evictions},
                            {"expirations", stats.expirations}, {"size", stats.size},
+                           {"lfu_decay_seconds", stats.lfuDecaySeconds}, {"lfu_decays", stats.lfuDecays},
                            {"capacity", stats.capacity}, {"used_bytes", stats.usedBytes},
                            {"max_bytes", stats.maxBytes}, {"wal_pending_bytes", wal.pendingBytes},
                            {"wal_peak_bytes", wal.peakBytes}, {"wal_waits", wal.waits},

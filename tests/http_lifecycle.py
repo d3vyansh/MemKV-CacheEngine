@@ -15,7 +15,8 @@ import time
 
 
 SERVER = Path(sys.argv[1]).resolve()
-for name in ("MEMKV_WAL_SYNC", "MEMKV_WAL_QUEUE_BYTES", "MEMKV_CAPACITY", "MEMKV_MAX_BYTES"):
+for name in ("MEMKV_WAL_SYNC", "MEMKV_WAL_QUEUE_BYTES", "MEMKV_CAPACITY", "MEMKV_MAX_BYTES",
+             "MEMKV_LFU_DECAY_SECONDS"):
     os.environ.pop(name, None)
 
 
@@ -75,6 +76,7 @@ def check_server(directory, port):
         initial = cache_metrics(port)
         assert initial == {"hits": 0, "misses": 0, "hit_ratio": 0, "evictions": 0,
                            "expirations": 0, "size": 0, "capacity": 100,
+                           "lfu_decay_seconds": 60, "lfu_decays": 0,
                            "used_bytes": 0, "max_bytes": 0}
         with tempfile.TemporaryDirectory() as other:
             duplicate = subprocess.run([SERVER], cwd=other, env=dict(os.environ, PORT=str(port)),
@@ -176,6 +178,41 @@ def check_byte_limit(directory, port):
         assert cache_metrics(port)["used_bytes"] == 8
 
 
+def check_lfu_aging(directory, port):
+    for value in ("", "-1", "2s", str(2**31)):
+        result = subprocess.run([SERVER], cwd=directory,
+                                env=dict(os.environ, MEMKV_LFU_DECAY_SECONDS=value),
+                                capture_output=True, timeout=4)
+        assert result.returncode == 1 and b"MEMKV_LFU_DECAY_SECONDS" in result.stderr
+
+    with running_server(directory, port, signal.SIGTERM, capacity=2, MEMKV_LFU_DECAY_SECONDS="1"):
+        request(port, "POST", "/set", 200, {"key": "old", "value": 1})
+        request(port, "GET", "/get?key=old", 200)
+        request(port, "POST", "/set", 200, {"key": "recent", "value": 2})
+        # The cleaner alone must age the old key, without refreshing its recency.
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            stats = cache_metrics(port)
+            if stats["lfu_decays"]:
+                break
+            time.sleep(0.05)
+        assert stats["lfu_decay_seconds"] == stats["lfu_decays"] == 1
+        assert stats["hits"] == 1 and stats["size"] == 2 and not stats["expirations"]
+        request(port, "POST", "/set", 200, {"key": "next", "value": 3})
+        request(port, "GET", "/get?key=old", 404)
+        request(port, "GET", "/get?key=recent", 200)
+
+    with running_server(directory, port, signal.SIGTERM, capacity=2, MEMKV_LFU_DECAY_SECONDS="0"):
+        assert cache_metrics(port)["lfu_decay_seconds"] == 0
+        request(port, "GET", "/get?key=recent", 200)
+        request(port, "POST", "/set", 200, {"key": "newer", "value": 4})
+        time.sleep(1.1)
+        request(port, "POST", "/set", 200, {"key": "final", "value": 5})
+        request(port, "GET", "/get?key=newer", 404)
+        request(port, "GET", "/get?key=recent", 200)
+        assert cache_metrics(port)["lfu_decays"] == 0
+
+
 def check_wal(directory, port):
     for name, value in [("MEMKV_WAL_SYNC", "sometimes"), ("MEMKV_WAL_QUEUE_BYTES", "0"),
                         ("MEMKV_WAL_QUEUE_BYTES", "-2"), ("MEMKV_WAL_QUEUE_BYTES", "1MB")]:
@@ -226,6 +263,8 @@ if __name__ == "__main__":
         check_capacity(directory, port)
     with tempfile.TemporaryDirectory() as directory:
         check_byte_limit(directory, port)
+    with tempfile.TemporaryDirectory() as directory:
+        check_lfu_aging(directory, port)
     with tempfile.TemporaryDirectory() as directory:
         check_wal(directory, port)
     with tempfile.TemporaryDirectory() as directory:

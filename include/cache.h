@@ -21,6 +21,8 @@ struct CacheMetrics {
     std::uint64_t misses = 0;
     std::uint64_t evictions = 0;
     std::uint64_t expirations = 0;
+    std::uint64_t lfuDecays = 0;
+    std::int64_t lfuDecaySeconds = 0;
     std::size_t size = 0;
     std::size_t capacity = 0;
     std::size_t usedBytes = 0;
@@ -35,18 +37,19 @@ struct CacheMetrics {
 class Cache {
 public:
     static constexpr std::size_t defaultCapacity = 100;
+    static constexpr std::chrono::seconds defaultLFUDecay{60};
     enum class Locking { Single, Sharded };
     Cache(std::size_t capacity = defaultCapacity, std::size_t maxBytes = 0,
-          Locking locking = Locking::Sharded, WalOptions options = {})
-        : locking(locking), capacity(capacity), maxBytes(maxBytes),
-          freeSlots(capacity), freeBytes(maxBytes), wal("wal.log", options) {}
+          Locking locking = Locking::Sharded, WalOptions options = {},
+          std::chrono::seconds lfuDecay = defaultLFUDecay);
 
     static constexpr std::chrono::seconds defaultTTL{300};
     static constexpr std::chrono::seconds maxTTL{std::numeric_limits<std::int32_t>::max()};
 
     bool set(const std::string& key, const json& value, std::int8_t mode,
              std::optional<std::int64_t> expiresAtMs = std::nullopt,
-             std::chrono::seconds ttl = defaultTTL, std::uint64_t initialFrequency = 1);
+             std::chrono::seconds ttl = defaultTTL, std::optional<std::uint64_t> savedFrequency = {},
+             std::int64_t frequencyAtMs = 0);
     std::optional<json> get(const std::string& key);
     bool del(const std::string& key, std::int8_t mode);
     void ttlExpire();
@@ -76,6 +79,7 @@ private:
         // Node addresses survive unordered_map rehashes. Unlink before erasing.
         std::vector<Entries::value_type*> deadlines;
         std::map<Rank, std::string> ranking;
+        Clock::time_point lastDecay;
         CacheMetrics counters;
 
         using Iterator = Entries::iterator;
@@ -103,6 +107,7 @@ private:
 
     std::array<Shard, shardCount> shards;
     const Locking locking;
+    const std::chrono::seconds decayInterval;
     std::atomic<std::uint64_t> accessOrder{0};
     const std::size_t capacity;
     const std::size_t maxBytes;
@@ -113,7 +118,8 @@ private:
     Shard& shardFor(const std::string& key);
     std::mutex& mutexFor(Shard& shard);
     AllLocks lockAll();
-    void touch(Shard& shard, Entry& entry);
+    void age(Shard& shard, Clock::time_point now);
+    void touch(Shard& shard, Entry& entry, std::uint64_t frequency);
     void erase(Shard& shard, Shard::Iterator it, Removal reason);
     void expire(Shard& shard, Clock::time_point now, Removal reason = Removal::Expiration);
     std::vector<std::string> selectVictims(const std::string& key, std::size_t bytes,

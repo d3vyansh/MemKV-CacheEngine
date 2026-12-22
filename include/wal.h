@@ -37,6 +37,7 @@ public:
         std::int64_t deadlineMs;
         std::uint64_t frequency;
         std::uint64_t lastAccess;
+        std::int64_t frequencyAtMs;
     };
     using Snapshot = std::vector<SnapshotEntry>;
 
@@ -44,7 +45,8 @@ public:
     ~WAL();
 
     void logSet(const std::string& key, const nlohmann::json& value,
-                const std::vector<std::string>& evicted, std::int64_t expiresAtMs);
+                const std::vector<std::string>& evicted, std::int64_t expiresAtMs,
+                std::uint64_t frequency, std::int64_t frequencyAtMs);
     void logDel(const std::string& key);
     bool needsCompaction();
     WalStats stats();
